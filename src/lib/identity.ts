@@ -79,6 +79,37 @@ export function updateSavedPreferences(pseudo: string, color: string): DeviceIde
   return next;
 }
 
+export function clearAllDeviceData(): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < window.localStorage.length; i += 1) {
+        const key = window.localStorage.key(i);
+        if (key && key.startsWith('bingo-live:')) {
+          keysToRemove.push(key);
+        }
+      }
+      for (const key of keysToRemove) {
+        window.localStorage.removeItem(key);
+      }
+    }
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const sessionKeys: string[] = [];
+      for (let i = 0; i < window.sessionStorage.length; i += 1) {
+        const key = window.sessionStorage.key(i);
+        if (key && key.startsWith('bingo-live:')) {
+          sessionKeys.push(key);
+        }
+      }
+      for (const key of sessionKeys) {
+        window.sessionStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
 /**
  * Extrait la clé admin depuis le fragment URL (#admin=...) sans jamais la transmettre dans une requête GET.
  */

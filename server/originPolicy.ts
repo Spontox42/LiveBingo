@@ -1,21 +1,40 @@
 import type { IncomingMessage } from 'node:http';
 
-function normalizeOrigin(raw: string): string | null {
+/**
+ * Origines mobiles Capacitor autorisées par défaut pour l'application Android (et iOS).
+ * Exactes uniquement (pas de port arbitraire, pas de joker).
+ */
+export const DEFAULT_NATIVE_ORIGINS: ReadonlySet<string> = new Set([
+  'https://localhost',
+  'capacitor://localhost',
+]);
+
+export function normalizeOrigin(raw: string): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '*' || trimmed.toLowerCase() === 'null') return null;
+
   try {
-    const parsed = new URL(raw.trim());
+    const parsed = new URL(trimmed);
+    if (!['http:', 'https:', 'capacitor:'].includes(parsed.protocol)) {
+      return null;
+    }
+    if (parsed.username || parsed.password) {
+      return null;
+    }
+    // Une origine HTTP ne doit contenir ni chemin significatif ni query/hash
+    if ((parsed.pathname && parsed.pathname !== '/') || parsed.search || parsed.hash) {
+      return null;
+    }
+    if (!parsed.host) return null;
     return `${parsed.protocol}//${parsed.host}`.toLowerCase();
   } catch {
-    // Support custom schemes like capacitor://localhost
-    const trimmed = raw.trim().replace(/\/+$/, '').toLowerCase();
-    if (/^[a-z][a-z0-9+.-]*:\/\/[^/\s]+$/.test(trimmed)) {
-      return trimmed;
-    }
     return null;
   }
 }
 
 export function parseAllowedOrigins(envValue: string | undefined): Set<string> {
-  const set = new Set<string>();
+  const set = new Set<string>(DEFAULT_NATIVE_ORIGINS);
   if (!envValue) return set;
   for (const part of envValue.split(',')) {
     const normalized = normalizeOrigin(part);
@@ -27,22 +46,14 @@ export function parseAllowedOrigins(envValue: string | undefined): Set<string> {
 export function getRequestSelfOrigins(req: IncomingMessage, appUrl?: string): Set<string> {
   const selfOrigins = new Set<string>();
   const hostHeader = req.headers['host'];
-  const forwardedHost = req.headers['x-forwarded-host'];
-  const hosts = new Set<string>();
 
   if (typeof hostHeader === 'string' && hostHeader.trim()) {
-    hosts.add(hostHeader.trim().toLowerCase());
-  }
-  if (typeof forwardedHost === 'string' && forwardedHost.trim()) {
-    for (const h of forwardedHost.split(',')) {
-      const clean = h.trim().toLowerCase();
-      if (clean) hosts.add(clean);
+    const cleanHost = hostHeader.trim().toLowerCase();
+    // Empêche toute injection dans l'en-tête Host
+    if (/^[a-z0-9.-]+(?::\d{1,5})?$/.test(cleanHost)) {
+      selfOrigins.add(`http://${cleanHost}`);
+      selfOrigins.add(`https://${cleanHost}`);
     }
-  }
-
-  for (const host of hosts) {
-    selfOrigins.add(`http://${host}`);
-    selfOrigins.add(`https://${host}`);
   }
 
   if (appUrl) {
@@ -55,10 +66,10 @@ export function getRequestSelfOrigins(req: IncomingMessage, appUrl?: string): Se
 
 /**
  * Vérifie si l'en-tête Origin de la requête est autorisé :
- * - Même origine que le serveur (Host / X-Forwarded-Host / APP_URL)
- * - Ou explicitement présent dans ALLOWED_ORIGINS
- * En l'absence d'en-tête Origin (ex: clients non-navigateur / tests Node),
- * la connexion est autorisée uniquement si `allowMissingOrigin` est vrai.
+ * - Même origine que le serveur (Host / APP_URL)
+ * - Origine Android/Capacitor (`https://localhost`, `capacitor://localhost`)
+ * - Ou explicitement présent dans ALLOWED_ORIGINS (ex. GitHub Pages `https://<user>.github.io`)
+ * Refuse systématiquement toute origine inconnue ou forgée.
  */
 export function isOriginAllowed(
   req: IncomingMessage,

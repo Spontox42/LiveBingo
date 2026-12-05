@@ -7,9 +7,12 @@ import {
   Check,
   Clock,
   Flag,
+  Grid3X3,
+  History,
   Pause,
   Pencil,
   Play,
+  Settings,
   Share2,
   ShieldCheck,
   SlidersHorizontal,
@@ -49,6 +52,7 @@ import { BingoCell } from '../components/BingoCell.tsx';
 import { CellDetailModal } from '../components/CellDetailModal.tsx';
 import { ConfettiOverlay } from '../components/ConfettiOverlay.tsx';
 import { ConfirmModal } from '../components/ConfirmModal.tsx';
+import { DeviceSettingsPanel } from '../components/DeviceSettingsPanel.tsx';
 import type { GridEditorSubmitValues } from '../components/GridEditorForm.tsx';
 import { IdentityForm } from '../components/IdentityForm.tsx';
 import {
@@ -58,6 +62,7 @@ import {
 } from '../components/ReactionBar.tsx';
 import { ResultsModal } from '../components/ResultsModal.tsx';
 import { ShareModal } from '../components/ShareModal.tsx';
+import { useDevicePreferences } from '../context/PreferencesContext.tsx';
 import { useSocketConnection } from '../hooks/useSocketConnection.ts';
 import {
   computeTimerElapsedMs,
@@ -66,10 +71,12 @@ import {
   formatLocalTimeHHmm,
 } from '../lib/colorContrast.ts';
 import {
+  clearAllDeviceData,
   extractAdminKeyFromHash,
   getOrCreateDeviceIdentity,
   updateSavedPreferences,
 } from '../lib/identity.ts';
+import { getTextSizeMultiplier } from '../lib/preferences.ts';
 import {
   playBingoFanfare,
   playOneCellLeftSound,
@@ -102,6 +109,7 @@ export function RoomPage() {
   );
 
   const { socket, status: socketStatus, connectionError, reconnectCount } = useSocketConnection();
+  const { preferences, resetPreferences } = useDevicePreferences();
 
   const [identity, setIdentity] = useState(() => getOrCreateDeviceIdentity());
   const [room, setRoom] = useState<PublicRoomState | null>(null);
@@ -127,6 +135,10 @@ export function RoomPage() {
   const [adminBusy, setAdminBusy] = useState(false);
   const [adminError, setAdminError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Navigation basse (Étape 5) : Grille / Joueurs / Historique / Réglages
+  const [activeTab, setActiveTab] = useState<'grid' | 'players' | 'history' | 'settings'>('grid');
+  const [leaveAndEraseOpen, setLeaveAndEraseOpen] = useState(false);
 
   // Édition rapide d'une case sur la grille (admin uniquement)
   const [cellEditMode, setCellEditMode] = useState(false);
@@ -157,15 +169,18 @@ export function RoomPage() {
   const [detailCellIndex, setDetailCellIndex] = useState<number | null>(null);
   const [resultsOpen, setResultsOpen] = useState(false);
 
+  const gridContainerRef = useRef<HTMLDivElement | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const reactionCooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const highlightTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
   const roomRef = useRef<PublicRoomState | null>(null);
+  const prefsRef = useRef(preferences);
   const initializedRoundKeyRef = useRef<string | null>(null);
   const seenCompletedIdsRef = useRef<Set<string>>(new Set());
   const seenAlmostIdsRef = useRef<Set<string>>(new Set());
 
   roomRef.current = room;
+  prefsRef.current = preferences;
 
   const showToast = useCallback((text: string, tone: 'info' | 'error' = 'info') => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -382,8 +397,15 @@ export function RoomPage() {
           roundObj?.cells[payload.cellIndex]?.text ??
           `Case #${payload.cellIndex + 1}`;
         flashCellHighlight(payload.cellIndex);
-        showToast(`${actor?.pseudo ?? 'Un joueur'} a coché « ${cellText} »`);
-        playPeerClaimSound(snapshot.settings.soundEnabled);
+        const p = prefsRef.current;
+        if (p.notificationsEnabled) {
+          const msg = `${actor?.pseudo ?? 'Un joueur'} a coché « ${cellText} »`;
+          showToast(msg);
+          if (typeof document !== 'undefined' && document.hidden) {
+            void platform.notify(snapshot.title, { body: msg });
+          }
+        }
+        playPeerClaimSound(p.soundEnabled && snapshot.settings.soundEnabled);
       }
 
       setRoom((prev) => {
@@ -969,8 +991,19 @@ export function RoomPage() {
       });
       setOneCellLeftBanner(null);
       setConfettiBurstKey((k) => k + 1);
-      playBingoFanfare(room.settings.soundEnabled);
-      platform.vibrate([40, 60, 40, 60, 120]);
+      const p = prefsRef.current;
+      playBingoFanfare(p.soundEnabled && room.settings.soundEnabled);
+      if (p.vibrationEnabled) {
+        platform.vibrate([40, 60, 40, 60, 120]);
+      }
+      if (p.notificationsEnabled && typeof document !== 'undefined' && document.hidden) {
+        void platform.notify(`BINGO ! ${labels.join(' · ')}`, {
+          body:
+            winnerSet.size > 0
+              ? `Complété par ${Array.from(winnerSet).join(', ')}`
+              : `Un motif vient d'être complété dans ${room.title}`,
+        });
+      }
     } else if (room.settings.oneCellLeftAlert !== false) {
       const newlyAlmost = roundScoring.almostCompletedPatterns.filter(
         (ap) => !seenAlmostIdsRef.current.has(ap.id)
@@ -989,8 +1022,11 @@ export function RoomPage() {
         setOneCellLeftBanner(
           `Plus qu’une case pour ${first.label}${ownerPseudo ? ` (${ownerPseudo})` : ''} : « ${cellText} »${extra}`
         );
-        playOneCellLeftSound(room.settings.soundEnabled);
-        platform.vibrate(25);
+        const p = prefsRef.current;
+        playOneCellLeftSound(p.soundEnabled && room.settings.soundEnabled);
+        if (p.vibrationEnabled) {
+          platform.vibrate(25);
+        }
       } else if (roundScoring.almostCompletedPatterns.length === 0) {
         setOneCellLeftBanner(null);
       }
@@ -1105,11 +1141,11 @@ export function RoomPage() {
         (res) => {
           setPendingCellIndex(null);
           if (!res.ok) {
-            platform.vibrate([25, 35, 25]);
+            if (prefsRef.current.vibrationEnabled) platform.vibrate([25, 35, 25]);
             showToast(res.error, 'error');
             return;
           }
-          platform.vibrate(16);
+          if (prefsRef.current.vibrationEnabled) platform.vibrate(16);
           if (res.pendingApproval) {
             showToast('Validation envoyée — en attente de l’accord de l’admin');
           }
@@ -1249,10 +1285,27 @@ export function RoomPage() {
           showToast(res.error, 'error');
           return;
         }
-        platform.vibrate(12);
+        if (prefsRef.current.vibrationEnabled) platform.vibrate(12);
         showToast('Validation annulée');
       }
     );
+  };
+
+  const handleGridKeyboardNavigate = useCallback((nextIndex: number) => {
+    const container = gridContainerRef.current;
+    if (!container) return;
+    const target = container.querySelector<HTMLButtonElement>(`[data-cell-index="${nextIndex}"]`);
+    target?.focus();
+  }, []);
+
+  const handleConfirmLeaveAndErase = () => {
+    setLeaveAndEraseOpen(false);
+    if (room && socketStatus === 'connected') {
+      socket.emit('room:leave', { code: room.code }, () => {});
+    }
+    clearAllDeviceData();
+    resetPreferences();
+    navigate('/', { replace: true });
   };
 
   // -------------------------------------------------------------------------
@@ -1368,7 +1421,9 @@ export function RoomPage() {
   }
 
   const isOnline = socketStatus === 'connected';
-  const recentEvents = [...room.events].reverse().slice(0, 14);
+  const allEventsNewestFirst = [...room.events].reverse();
+  const recentEvents = allEventsNewestFirst.slice(0, 14);
+  const textScale = getTextSizeMultiplier(preferences.textSize);
   const unclaimCellText = unclaimTarget
     ? currentRound.cells[unclaimTarget.cellIndex]?.text ?? ''
     : '';
@@ -1384,12 +1439,66 @@ export function RoomPage() {
       : null;
   const roundStartedAt = currentRound.startedAt ?? room.timer.startedAt ?? room.createdAt;
   const isGridLocked = room.status !== 'active' && !cellEditMode;
+  const activeOnlineCount = activePlayers.filter((p) => isPlayerActive(p)).length;
+
+  const renderEventLabel = (ev: PublicRoomState['events'][number]): string => {
+    const actor = ev.playerId ? playersById.get(ev.playerId) : null;
+    const roundObj = room.rounds.find((r) => r.round === ev.round);
+    const cellText =
+      ev.cellIndex !== null && roundObj?.cells[ev.cellIndex]
+        ? roundObj.cells[ev.cellIndex].text
+        : null;
+
+    if (ev.type === 'player_joined') {
+      return `${actor?.pseudo ?? 'Un joueur'} a rejoint la salle`;
+    }
+    if (ev.type === 'player_updated') {
+      return `${actor?.pseudo ?? 'Un joueur'} a modifié son profil`;
+    }
+    if (ev.type === 'player_renamed') {
+      return `L’admin a renommé un joueur en ${actor?.pseudo ?? 'inconnu'}`;
+    }
+    if (ev.type === 'player_kicked') {
+      return `${actor?.pseudo ?? 'Un joueur'} a été exclu`;
+    }
+    if (ev.type === 'cell_claimed') {
+      return `${actor?.pseudo ?? 'Un joueur'} a coché « ${cellText ?? `#${(ev.cellIndex ?? 0) + 1}`} »`;
+    }
+    if (ev.type === 'cell_claim_pending') {
+      return `${actor?.pseudo ?? 'Un joueur'} demande la validation de « ${cellText ?? `#${(ev.cellIndex ?? 0) + 1}`} »`;
+    }
+    if (ev.type === 'cell_claim_approved') {
+      return `L’admin a validé « ${cellText ?? `#${(ev.cellIndex ?? 0) + 1}`} » pour ${actor?.pseudo ?? 'un joueur'}`;
+    }
+    if (ev.type === 'cell_claim_rejected') {
+      return `L’admin a refusé « ${cellText ?? `#${(ev.cellIndex ?? 0) + 1}`} » pour ${actor?.pseudo ?? 'un joueur'}`;
+    }
+    if (ev.type === 'cell_unclaimed') {
+      return `${actor?.pseudo ?? 'Un joueur'} a annulé « ${cellText ?? `#${(ev.cellIndex ?? 0) + 1}`} »`;
+    }
+    if (ev.type === 'cell_edited') {
+      return `Case #${(ev.cellIndex ?? 0) + 1} modifiée par l’admin`;
+    }
+    if (ev.type === 'round_started') {
+      return `Nouvelle manche démarrée (Manche ${ev.round})`;
+    }
+    if (ev.type === 'room_status_changed') {
+      return 'État de la partie ou chronomètre mis à jour';
+    }
+    if (ev.type === 'rules_updated') {
+      return 'Règles de la partie mises à jour par l’admin';
+    }
+    if (ev.type === 'room_updated') {
+      return 'Paramètres de la salle mis à jour';
+    }
+    return 'Salle créée';
+  };
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F6F7F9] text-slate-900">
-      {/* Header compact <= 56px */}
-      <header className="sticky top-0 z-30 h-14 bg-white/95 backdrop-blur-md border-b border-slate-200">
-        <div className="max-w-6xl mx-auto h-full px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4">
+      {/* Header compact <= 56px avec zone sûre haute */}
+      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200 safe-top">
+        <div className="max-w-6xl mx-auto h-14 px-2.5 sm:px-6 flex items-center justify-between gap-1.5 sm:gap-4">
           <div className="flex items-center gap-2 min-w-0">
             <Link
               to="/"
@@ -1485,7 +1594,7 @@ export function RoomPage() {
         </div>
       </header>
 
-      <main className="flex-1 max-w-6xl w-full mx-auto px-2.5 sm:px-6 py-4 sm:py-6 space-y-4">
+      <main className="flex-1 max-w-6xl w-full mx-auto px-2 sm:px-6 pt-3 sm:pt-6 pb-[calc(5.25rem+env(safe-area-inset-bottom,0px))] space-y-4">
         {!isOnline && (
           <div
             role="status"
@@ -1685,318 +1794,492 @@ export function RoomPage() {
           </section>
         )}
 
-        {/* Layout principal : Grille 3×3–6×6 + Panneau joueurs/activité */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-start">
-          {/* Grille */}
-          <section
-            className="lg:col-span-8 space-y-2.5"
-            aria-label={`Grille de bingo ${room.size} par ${room.size}`}
-          >
-            {room.description && (
-              <p className="text-sm text-slate-600 leading-relaxed px-0.5">{room.description}</p>
-            )}
+        {/* Onglet principal : Grille (+ panneau latéral sur desktop lg+) */}
+        {activeTab === 'grid' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-start">
+            {/* Grille */}
+            <section
+              className="lg:col-span-8 space-y-2.5"
+              aria-label={`Grille de bingo ${room.size} par ${room.size}`}
+            >
+              {room.description && (
+                <p className="text-sm text-slate-600 leading-relaxed px-0.5">{room.description}</p>
+              )}
 
-            <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-xs text-slate-600">
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <span>
-                  Manche{' '}
-                  <strong className="font-mono tabular-nums text-slate-900">
-                    {room.currentRound}
-                  </strong>
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  Grille {room.size}×{room.size}
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  <strong className="font-mono tabular-nums text-slate-900">
-                    {totalClaimedCells}/{playableCellsCount}
-                  </strong>{' '}
-                  cases validées
-                </span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  {room.settings.cellMode === 'shared' ? 'Mode partagé' : 'Mode exclusif'}
-                </span>
-                {room.timer.enabled && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="inline-flex items-center gap-1 font-mono tabular-nums font-bold text-slate-900">
-                      <Timer className="w-3.5 h-3.5 text-[#1D4ED8]" />
-                      {timerRemainingMs !== null
-                        ? `${formatDurationMmSs(timerRemainingMs)} rest.`
-                        : formatDurationMmSs(timerElapsedMs)}
-                    </span>
-                  </>
+              <div className="flex flex-wrap items-center justify-between gap-2 px-0.5 text-xs text-slate-600">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span>
+                    Manche{' '}
+                    <strong className="font-mono tabular-nums text-slate-900">
+                      {room.currentRound}
+                    </strong>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    Grille {room.size}×{room.size}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    <strong className="font-mono tabular-nums text-slate-900">
+                      {totalClaimedCells}/{playableCellsCount}
+                    </strong>{' '}
+                    cases validées
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {room.settings.cellMode === 'shared' ? 'Mode partagé' : 'Mode exclusif'}
+                  </span>
+                  {room.timer.enabled && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="inline-flex items-center gap-1 font-mono tabular-nums font-bold text-slate-900">
+                        <Timer className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                        {timerRemainingMs !== null
+                          ? `${formatDurationMmSs(timerRemainingMs)} rest.`
+                          : formatDurationMmSs(timerElapsedMs)}
+                      </span>
+                    </>
+                  )}
+                </div>
+
+                {isAdmin && adminKey && (
+                  <div className="flex items-center gap-1.5">
+                    {room.status === 'active' && (
+                      <button
+                        type="button"
+                        disabled={adminBusy}
+                        onClick={() => handleAdminUpdateStatus({ status: 'paused' })}
+                        className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1 whitespace-nowrap"
+                      >
+                        <Pause className="w-3.5 h-3.5" />
+                        Pause
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setCellEditMode((v) => !v)}
+                      className={`min-h-[34px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                        cellEditMode
+                          ? 'bg-[#1D4ED8] text-white border-[#1D4ED8]'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                      {cellEditMode ? 'Quitter l’édition' : 'Éditer une case'}
+                    </button>
+                  </div>
                 )}
               </div>
 
-              {isAdmin && adminKey && (
-                <div className="flex items-center gap-1.5">
-                  {room.status === 'active' && (
-                    <button
-                      type="button"
-                      disabled={adminBusy}
-                      onClick={() => handleAdminUpdateStatus({ status: 'paused' })}
-                      className="min-h-[34px] px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1 whitespace-nowrap"
-                    >
-                      <Pause className="w-3.5 h-3.5" />
-                      Pause
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setCellEditMode((v) => !v)}
-                    className={`min-h-[34px] px-2.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-                      cellEditMode
-                        ? 'bg-[#1D4ED8] text-white border-[#1D4ED8]'
-                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-                    }`}
-                  >
-                    <Pencil className="w-3.5 h-3.5" />
-                    {cellEditMode ? 'Quitter l’édition' : 'Éditer une case'}
-                  </button>
+              {/* Motifs gagnants complétés */}
+              {roundScoring && roundScoring.completedPatterns.length > 0 && (
+                <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-amber-950">
+                  <span className="font-bold inline-flex items-center gap-1.5">
+                    <Trophy className="w-3.5 h-3.5 text-amber-600" />
+                    {roundScoring.completedPatterns.length > 1
+                      ? `${roundScoring.completedPatterns.length} motifs complétés :`
+                      : 'Motif complété :'}
+                  </span>
+                  <span className="font-medium">
+                    {roundScoring.completedPatterns
+                      .map((cp) => {
+                        const who = cp.completedByPlayerId
+                          ? playersById.get(cp.completedByPlayerId)?.pseudo
+                          : null;
+                        return who ? `${cp.label} (${who})` : cp.label;
+                      })
+                      .join(' · ')}
+                  </span>
                 </div>
               )}
-            </div>
 
-            {/* Motifs gagnants complétés */}
-            {roundScoring && roundScoring.completedPatterns.length > 0 && (
-              <div className="rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-amber-950">
-                <span className="font-bold inline-flex items-center gap-1.5">
-                  <Trophy className="w-3.5 h-3.5 text-amber-600" />
-                  {roundScoring.completedPatterns.length > 1
-                    ? `${roundScoring.completedPatterns.length} motifs complétés :`
-                    : 'Motif complété :'}
-                </span>
-                <span className="font-medium">
-                  {roundScoring.completedPatterns
-                    .map((cp) => {
-                      const who = cp.completedByPlayerId
-                        ? playersById.get(cp.completedByPlayerId)?.pseudo
-                        : null;
-                      return who ? `${cp.label} (${who})` : cp.label;
-                    })
-                    .join(' · ')}
-                </span>
-              </div>
-            )}
+              {cellEditMode && (
+                <p className="text-xs font-medium text-[#1D4ED8] px-0.5">
+                  Touchez n’importe quelle case de la grille pour modifier son texte ou son emoji.
+                </p>
+              )}
 
-            {cellEditMode && (
-              <p className="text-xs font-medium text-[#1D4ED8] px-0.5">
-                Touchez n’importe quelle case de la grille pour modifier son texte ou son emoji.
-              </p>
-            )}
-
-            <div className="relative">
-              <div className={`grid ${GRID_COLS_CLASS[room.size]} gap-1.5 sm:gap-2.5`}>
-                {currentRound.cells.map((cell, index) => (
-                  <BingoCell
-                    key={`${room.currentRound}-${index}`}
-                    index={index}
-                    cell={cell}
-                    playersById={playersById}
-                    selfPlayerId={self.id}
-                    cellMode={room.settings.cellMode}
-                    timeDisplayMode={room.settings.timeDisplayMode}
-                    roundStartedAt={roundStartedAt}
-                    nowMs={nowMs}
-                    isWinningCell={Boolean(roundScoring?.winningCellIndices.has(index))}
-                    isAlmostWinning={Boolean(
-                      room.settings.oneCellLeftAlert !== false &&
-                        roundScoring?.almostWinningCellIndices.has(index)
-                    )}
-                    isHighlighted={highlightedCells.has(index)}
-                    disabled={!isOnline || isGridLocked}
-                    pending={pendingCellIndex === index}
-                    editMode={cellEditMode}
-                    onPress={handleCellPress}
-                    onLongPress={(idx) => setDetailCellIndex(idx)}
-                  />
-                ))}
-              </div>
-              <FloatingReactionsOverlay reactions={floatingReactions} />
-            </div>
-
-            {/* Barre de réactions emoji éphémères (1/s max) */}
-            <ReactionBar
-              disabled={!isOnline}
-              coolingDown={reactionCoolingDown}
-              onSend={handleSendReaction}
-            />
-
-            <p className="text-[11px] text-slate-500 px-0.5">
-              Astuce : appui long (ou clic droit) sur une case pour voir son détail et son
-              historique complet.
-            </p>
-          </section>
-
-          {/* Panneau latéral : Classement / Joueurs & Activité récente */}
-          <aside className="lg:col-span-4 space-y-4">
-            <section className="rounded-2xl bg-white border border-slate-200 p-4 sm:p-5">
-              <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
-                <div className="flex items-center gap-2">
-                  <Users className="w-4 h-4 text-slate-500" />
-                  <h2 className="text-sm font-bold text-slate-900">Classement & joueurs</h2>
+              <div className="relative">
+                <div
+                  ref={gridContainerRef}
+                  role="grid"
+                  aria-label={`Grille de bingo ${room.size} sur ${room.size}`}
+                  className={`grid ${GRID_COLS_CLASS[room.size]} ${
+                    room.size === 6 ? 'gap-1 sm:gap-2' : 'gap-1.5 sm:gap-2.5'
+                  }`}
+                >
+                  {currentRound.cells.map((cell, index) => (
+                    <BingoCell
+                      key={`${room.currentRound}-${index}`}
+                      index={index}
+                      gridSize={room.size}
+                      cell={cell}
+                      playersById={playersById}
+                      selfPlayerId={self.id}
+                      cellMode={room.settings.cellMode}
+                      timeDisplayMode={room.settings.timeDisplayMode}
+                      roundStartedAt={roundStartedAt}
+                      nowMs={nowMs}
+                      isWinningCell={Boolean(roundScoring?.winningCellIndices.has(index))}
+                      isAlmostWinning={Boolean(
+                        room.settings.oneCellLeftAlert !== false &&
+                          roundScoring?.almostWinningCellIndices.has(index)
+                      )}
+                      isHighlighted={highlightedCells.has(index)}
+                      colorblindMode={preferences.colorblindMode}
+                      showPseudo={preferences.showCellPseudo}
+                      showTime={preferences.showCellTime}
+                      textScale={textScale}
+                      disabled={!isOnline || isGridLocked}
+                      pending={pendingCellIndex === index}
+                      editMode={cellEditMode}
+                      onPress={handleCellPress}
+                      onLongPress={(idx) => setDetailCellIndex(idx)}
+                      onKeyboardNavigate={handleGridKeyboardNavigate}
+                    />
+                  ))}
                 </div>
-                <span className="text-xs font-mono tabular-nums text-slate-500">
-                  {activePlayers.filter((p) => isPlayerActive(p)).length}/{activePlayers.length}
-                  {room.settings.maxPlayers !== null ? ` (max ${room.settings.maxPlayers})` : ''}{' '}
-                  actifs
-                </span>
+                <FloatingReactionsOverlay reactions={floatingReactions} />
               </div>
 
-              <p className="mt-2 text-[11px] text-slate-500">
-                {room.settings.victoryMode === 'collective'
-                  ? 'Victoire collective'
-                  : 'Victoire individuelle'}{' '}
-                · {room.settings.pointsPerCell} pt/case · +{room.settings.pointsPerPattern}{' '}
-                pts/motif
+              {/* Barre de réactions emoji éphémères (1/s max) */}
+              <ReactionBar
+                disabled={!isOnline}
+                coolingDown={reactionCoolingDown}
+                onSend={handleSendReaction}
+              />
+
+              <p className="text-[11px] text-slate-500 px-0.5">
+                Astuce : appui long (ou clic droit / touche i) sur une case pour son détail et son
+                historique complet. Flèches du clavier pour parcourir la grille.
               </p>
-
-              <ul className="mt-1 divide-y divide-slate-100">
-                {sortedActivePlayers.map((player, rankIdx) => {
-                  const summary = roundScoring?.scoresByPlayer.get(player.id);
-                  const points = summary?.points ?? 0;
-                  const approvedCells = summary?.approvedCells ?? 0;
-                  const completedCount = summary?.completedPatterns ?? 0;
-                  const progressPct = Math.round((summary?.bestPatternProgress ?? 0) * 100);
-                  const isMe = player.id === self.id;
-                  const activeNow = isPlayerActive(player);
-                  return (
-                    <li key={player.id} className="py-2.5 space-y-1 text-sm">
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="w-5 text-[11px] font-mono tabular-nums font-bold text-slate-400 shrink-0">
-                            #{rankIdx + 1}
-                          </span>
-                          <span
-                            aria-hidden="true"
-                            className="w-3.5 h-3.5 rounded-full shrink-0 border border-black/10"
-                            style={{ backgroundColor: player.color }}
-                          />
-                          <span className="font-medium text-slate-900 truncate">
-                            {player.pseudo}
-                            {isMe ? ' (vous)' : ''}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2 text-xs text-slate-500 shrink-0">
-                          <span className="font-mono tabular-nums font-bold text-slate-900">
-                            {points} {points > 1 ? 'pts' : 'pt'}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">
-                            {approvedCells} {approvedCells > 1 ? 'cases' : 'case'}
-                          </span>
-                          {completedCount > 0 && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              <span className="font-mono tabular-nums font-semibold text-amber-700">
-                                {completedCount} 🏆
-                              </span>
-                            </>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-2 pl-7 text-[11px] text-slate-500">
-                        <span
-                          className={`inline-flex items-center gap-1.5 ${
-                            activeNow ? 'text-emerald-700' : 'text-slate-400'
-                          }`}
-                        >
-                          <span
-                            aria-hidden="true"
-                            className={`w-1.5 h-1.5 rounded-full ${
-                              activeNow ? 'bg-emerald-500' : 'bg-slate-300'
-                            }`}
-                          />
-                          {activeNow ? 'Actif' : 'Inactif'}
-                        </span>
-                        {room.settings.victoryMode === 'individual' && (
-                          <span className="font-mono tabular-nums text-slate-600">
-                            Meilleur motif : {progressPct}%
-                          </span>
-                        )}
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
             </section>
 
-            <section className="rounded-2xl bg-white border border-slate-200 p-4 sm:p-5">
-              <h2 className="text-sm font-bold text-slate-900 pb-3 border-b border-slate-100">
-                Activité récente
-              </h2>
-              {recentEvents.length === 0 ? (
-                <p className="mt-3 text-xs text-slate-500">Aucune action pour le moment.</p>
-              ) : (
-                <ul className="mt-2 space-y-2">
-                  {recentEvents.map((ev) => {
-                    const actor = ev.playerId ? playersById.get(ev.playerId) : null;
-                    const cellText =
-                      ev.cellIndex !== null && ev.round === room.currentRound
-                        ? currentRound.cells[ev.cellIndex]?.text
-                        : null;
+            {/* Panneau latéral visible sur desktop (lg+) quand l'onglet Grille est actif */}
+            <aside className="hidden lg:block lg:col-span-4 space-y-4">
+              <section className="rounded-2xl bg-white border border-slate-200 p-4 sm:p-5">
+                <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
+                  <div className="flex items-center gap-2">
+                    <Users className="w-4 h-4 text-slate-500" />
+                    <h2 className="text-sm font-bold text-slate-900">Classement & joueurs</h2>
+                  </div>
+                  <span className="text-xs font-mono tabular-nums text-slate-500">
+                    {activeOnlineCount}/{activePlayers.length}
+                    {room.settings.maxPlayers !== null ? ` (max ${room.settings.maxPlayers})` : ''}{' '}
+                    actifs
+                  </span>
+                </div>
 
-                    let label = 'Salle créée';
-                    if (ev.type === 'player_joined') {
-                      label = `${actor?.pseudo ?? 'Un joueur'} a rejoint la salle`;
-                    } else if (ev.type === 'player_updated') {
-                      label = `${actor?.pseudo ?? 'Un joueur'} a modifié son profil`;
-                    } else if (ev.type === 'player_renamed') {
-                      label = `L’admin a renommé un joueur en ${actor?.pseudo ?? 'inconnu'}`;
-                    } else if (ev.type === 'player_kicked') {
-                      label = `${actor?.pseudo ?? 'Un joueur'} a été exclu`;
-                    } else if (ev.type === 'cell_claimed') {
-                      label = `${actor?.pseudo ?? 'Un joueur'} a coché « ${cellText ?? `#${(ev.cellIndex ?? 0) + 1}`} »`;
-                    } else if (ev.type === 'cell_claim_pending') {
-                      label = `${actor?.pseudo ?? 'Un joueur'} demande la validation de « ${cellText ?? `#${(ev.cellIndex ?? 0) + 1}`} »`;
-                    } else if (ev.type === 'cell_claim_approved') {
-                      label = `L’admin a validé « ${cellText ?? `#${(ev.cellIndex ?? 0) + 1}`} » pour ${actor?.pseudo ?? 'un joueur'}`;
-                    } else if (ev.type === 'cell_claim_rejected') {
-                      label = `L’admin a refusé « ${cellText ?? `#${(ev.cellIndex ?? 0) + 1}`} » pour ${actor?.pseudo ?? 'un joueur'}`;
-                    } else if (ev.type === 'cell_unclaimed') {
-                      label = `${actor?.pseudo ?? 'Un joueur'} a annulé « ${cellText ?? `#${(ev.cellIndex ?? 0) + 1}`} »`;
-                    } else if (ev.type === 'cell_edited') {
-                      label = `Case #${(ev.cellIndex ?? 0) + 1} modifiée par l’admin`;
-                    } else if (ev.type === 'round_started') {
-                      label = `Nouvelle manche démarrée (Manche ${ev.round})`;
-                    } else if (ev.type === 'room_status_changed') {
-                      label = 'État de la partie ou chronomètre mis à jour';
-                    } else if (ev.type === 'rules_updated') {
-                      label = 'Règles de la partie mises à jour par l’admin';
-                    } else if (ev.type === 'room_updated') {
-                      label = 'Paramètres de la salle mis à jour';
-                    }
+                <p className="mt-2 text-[11px] text-slate-500">
+                  {room.settings.victoryMode === 'collective'
+                    ? 'Victoire collective'
+                    : 'Victoire individuelle'}{' '}
+                  · {room.settings.pointsPerCell} pt/case · +{room.settings.pointsPerPattern}{' '}
+                  pts/motif
+                </p>
 
+                <ul className="mt-1 divide-y divide-slate-100">
+                  {sortedActivePlayers.map((player, rankIdx) => {
+                    const summary = roundScoring?.scoresByPlayer.get(player.id);
+                    const points = summary?.points ?? 0;
+                    const approvedCells = summary?.approvedCells ?? 0;
+                    const completedCount = summary?.completedPatterns ?? 0;
+                    const progressPct = Math.round((summary?.bestPatternProgress ?? 0) * 100);
+                    const isMe = player.id === self.id;
+                    const activeNow = isPlayerActive(player);
                     return (
-                      <li
-                        key={ev.id}
-                        className="flex items-baseline justify-between gap-3 text-xs text-slate-600"
-                      >
-                        <span className="leading-snug">{label}</span>
-                        <span className="font-mono tabular-nums text-slate-400 shrink-0">
-                          {formatLocalTimeHHmm(ev.at)}
-                        </span>
+                      <li key={player.id} className="py-2.5 space-y-1 text-sm">
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="w-5 text-[11px] font-mono tabular-nums font-bold text-slate-400 shrink-0">
+                              #{rankIdx + 1}
+                            </span>
+                            <span
+                              aria-hidden="true"
+                              className="w-3.5 h-3.5 rounded-full shrink-0 border border-black/10"
+                              style={{ backgroundColor: player.color }}
+                            />
+                            <span className="font-medium text-slate-900 truncate">
+                              {player.pseudo}
+                              {isMe ? ' (vous)' : ''}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 text-xs text-slate-500 shrink-0">
+                            <span className="font-mono tabular-nums font-bold text-slate-900">
+                              {points} {points > 1 ? 'pts' : 'pt'}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums">
+                              {approvedCells} {approvedCells > 1 ? 'cases' : 'case'}
+                            </span>
+                            {completedCount > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono tabular-nums font-semibold text-amber-700">
+                                  {completedCount} 🏆
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2 pl-7 text-[11px] text-slate-500">
+                          <span
+                            className={`inline-flex items-center gap-1.5 ${
+                              activeNow ? 'text-emerald-700' : 'text-slate-400'
+                            }`}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                activeNow ? 'bg-emerald-500' : 'bg-slate-300'
+                              }`}
+                            />
+                            {activeNow ? 'Actif' : 'Inactif'}
+                          </span>
+                          {room.settings.victoryMode === 'individual' && (
+                            <span className="font-mono tabular-nums text-slate-600">
+                              Meilleur motif : {progressPct}%
+                            </span>
+                          )}
+                        </div>
                       </li>
                     );
                   })}
                 </ul>
-              )}
-            </section>
-          </aside>
-        </div>
+              </section>
+
+              <section className="rounded-2xl bg-white border border-slate-200 p-4 sm:p-5">
+                <h2 className="text-sm font-bold text-slate-900 pb-3 border-b border-slate-100">
+                  Activité récente
+                </h2>
+                {recentEvents.length === 0 ? (
+                  <p className="mt-3 text-xs text-slate-500">Aucune action pour le moment.</p>
+                ) : (
+                  <ul className="mt-2 space-y-2">
+                    {recentEvents.map((ev) => (
+                      <li
+                        key={ev.id}
+                        className="flex items-baseline justify-between gap-3 text-xs text-slate-600"
+                      >
+                        <span className="leading-snug">{renderEventLabel(ev)}</span>
+                        <span className="font-mono tabular-nums text-slate-400 shrink-0">
+                          {formatLocalTimeHHmm(ev.at)}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            </aside>
+          </div>
+        )}
+
+        {/* Onglet Joueurs (plein écran mobile & desktop) */}
+        {activeTab === 'players' && (
+          <section
+            aria-label="Classement et joueurs"
+            className="max-w-2xl mx-auto rounded-2xl bg-white border border-slate-200 p-4 sm:p-6 space-y-3"
+          >
+            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2">
+                <Users className="w-5 h-5 text-[#1D4ED8]" />
+                <h2 className="text-base font-bold text-slate-900">Classement & joueurs</h2>
+              </div>
+              <span className="text-xs font-mono tabular-nums text-slate-500">
+                {activeOnlineCount}/{activePlayers.length}
+                {room.settings.maxPlayers !== null ? ` (max ${room.settings.maxPlayers})` : ''}{' '}
+                actifs
+              </span>
+            </div>
+
+            <p className="text-xs text-slate-500">
+              {room.settings.victoryMode === 'collective'
+                ? 'Victoire collective'
+                : 'Victoire individuelle'}{' '}
+              · {room.settings.pointsPerCell} pt/case · +{room.settings.pointsPerPattern} pts/motif
+              · Actif si vu depuis moins de 2 min.
+            </p>
+
+            <ul className="divide-y divide-slate-100">
+              {sortedActivePlayers.map((player, rankIdx) => {
+                const summary = roundScoring?.scoresByPlayer.get(player.id);
+                const points = summary?.points ?? 0;
+                const approvedCells = summary?.approvedCells ?? 0;
+                const completedCount = summary?.completedPatterns ?? 0;
+                const progressPct = Math.round((summary?.bestPatternProgress ?? 0) * 100);
+                const isMe = player.id === self.id;
+                const activeNow = isPlayerActive(player);
+                return (
+                  <li key={player.id} className="py-3 space-y-1 text-sm">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span className="w-6 text-xs font-mono tabular-nums font-bold text-slate-400 shrink-0">
+                          #{rankIdx + 1}
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          className="w-4 h-4 rounded-full shrink-0 border border-black/15"
+                          style={{ backgroundColor: player.color }}
+                        />
+                        <span className="font-semibold text-slate-900 truncate">
+                          {player.pseudo}
+                          {isMe ? ' (vous)' : ''}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2 text-xs text-slate-500 shrink-0">
+                        <span className="font-mono tabular-nums font-bold text-slate-900">
+                          {points} {points > 1 ? 'pts' : 'pt'}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-mono tabular-nums">
+                          {approvedCells} {approvedCells > 1 ? 'cases' : 'case'}
+                        </span>
+                        {completedCount > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums font-semibold text-amber-700">
+                              {completedCount} 🏆
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 pl-8 text-xs text-slate-500">
+                      <span
+                        className={`inline-flex items-center gap-1.5 ${
+                          activeNow ? 'text-emerald-700' : 'text-slate-400'
+                        }`}
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={`w-2 h-2 rounded-full ${
+                            activeNow ? 'bg-emerald-500' : 'bg-slate-300'
+                          }`}
+                        />
+                        {activeNow ? 'Actif' : 'Inactif'}
+                      </span>
+                      {room.settings.victoryMode === 'individual' && (
+                        <span className="font-mono tabular-nums text-slate-600">
+                          Meilleur motif : {progressPct}%
+                        </span>
+                      )}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
+
+        {/* Onglet Historique (fil complet + raccourci résultats/exports) */}
+        {activeTab === 'history' && (
+          <section
+            aria-label="Historique de la partie"
+            className="max-w-2xl mx-auto rounded-2xl bg-white border border-slate-200 p-4 sm:p-6 space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
+              <div className="flex items-center gap-2">
+                <History className="w-5 h-5 text-[#1D4ED8]" />
+                <h2 className="text-base font-bold text-slate-900">
+                  Historique ({allEventsNewestFirst.length})
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setResultsOpen(true)}
+                className="min-h-[40px] px-3.5 rounded-xl bg-[#1D4ED8] text-white text-xs font-semibold hover:bg-[#1E40AF] inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <BarChart3 className="w-4 h-4" />
+                Résultats, relecture & exports
+              </button>
+            </div>
+
+            {allEventsNewestFirst.length === 0 ? (
+              <p className="text-sm text-slate-500">Aucune action enregistrée pour le moment.</p>
+            ) : (
+              <ul className="divide-y divide-slate-100">
+                {allEventsNewestFirst.map((ev) => (
+                  <li
+                    key={ev.id}
+                    className="py-2.5 flex items-baseline justify-between gap-3 text-xs sm:text-sm text-slate-700"
+                  >
+                    <span className="leading-snug">
+                      <span className="font-mono text-[11px] text-slate-400 mr-1.5">
+                        M{ev.round}
+                      </span>
+                      {renderEventLabel(ev)}
+                    </span>
+                    <span className="font-mono tabular-nums text-xs text-slate-400 shrink-0">
+                      {formatLocalTimeHHmm(ev.at)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
+
+        {/* Onglet Réglages (préférences locales par appareil + quitter & effacer) */}
+        {activeTab === 'settings' && (
+          <div className="max-w-2xl mx-auto">
+            <DeviceSettingsPanel
+              roomCode={room.code}
+              onRequestLeaveAndErase={() => setLeaveAndEraseOpen(true)}
+              onRequestNotificationPermission={() => {
+                if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
+                  void Notification.requestPermission();
+                }
+              }}
+            />
+          </div>
+        )}
       </main>
 
-      {/* Toast non bloquant */}
+      {/* Navigation basse fixe avec zones sûres (Grille / Joueurs / Historique / Réglages) */}
+      <nav
+        aria-label="Navigation principale de la salle"
+        className="fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 safe-bottom"
+      >
+        <div className="max-w-3xl mx-auto grid grid-cols-4 px-1">
+          {(
+            [
+              { id: 'grid', label: 'Grille', icon: Grid3X3 },
+              { id: 'players', label: `Joueurs (${activeOnlineCount})`, shortLabel: 'Joueurs', icon: Users },
+              { id: 'history', label: 'Historique', icon: History },
+              { id: 'settings', label: 'Réglages', icon: Settings },
+            ] as const
+          ).map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                aria-current={active ? 'page' : undefined}
+                onClick={() => setActiveTab(item.id)}
+                className={`min-h-[56px] py-1.5 px-1 flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-inset focus-visible:outline-[#1D4ED8] ${
+                  active
+                    ? 'text-[#1D4ED8]'
+                    : 'text-slate-500 hover:text-slate-900'
+                }`}
+              >
+                <Icon className="w-5 h-5 shrink-0" aria-hidden="true" />
+                <span className="truncate max-w-full">
+                  {'shortLabel' in item ? item.shortLabel : item.label}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </nav>
+
+      {/* Toast non bloquant (au-dessus de la barre basse) */}
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-4 left-1/2 -translate-x-1/2 z-50 w-[calc(100%-2rem)] max-w-md pointer-events-none"
+          className="fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom,0px))] left-1/2 -translate-x-1/2 z-50 w-[calc(100%-2rem)] max-w-md pointer-events-none"
         >
           <div
             className={`rounded-xl px-4 py-3 text-sm font-semibold shadow-lg text-center ${
@@ -2007,6 +2290,18 @@ export function RoomPage() {
           </div>
         </div>
       )}
+
+      {/* Confirmation quitter la salle et effacer les données locales de cet appareil */}
+      <ConfirmModal
+        open={leaveAndEraseOpen}
+        title="Quitter et effacer cet appareil ?"
+        description="Vous quitterez cette salle et votre identifiant local, pseudo, couleur et préférences seront supprimés de cet appareil."
+        confirmLabel="Quitter et effacer"
+        cancelLabel="Annuler"
+        destructive
+        onCancel={() => setLeaveAndEraseOpen(false)}
+        onConfirm={handleConfirmLeaveAndErase}
+      />
 
       {/* Confettis de célébration Bingo */}
       <ConfettiOverlay burstKey={confettiBurstKey} />

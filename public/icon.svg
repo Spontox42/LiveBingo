@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Bingo Live">
+  <rect width="512" height="512" rx="112" fill="#1D4ED8" />
+  <rect x="64" y="64" width="384" height="384" rx="56" fill="#FFFFFF" />
+  <!-- 3x3 Bingo grid mark -->
+  <rect x="96" y="96" width="96" height="96" rx="20" fill="#2563EB" />
+  <rect x="208" y="96" width="96" height="96" rx="20" fill="#E2E8F0" />
+  <rect x="320" y="96" width="96" height="96" rx="20" fill="#DC2626" />
+  <rect x="96" y="208" width="96" height="96" rx="20" fill="#E2E8F0" />
+  <rect x="208" y="208" width="96" height="96" rx="20" fill="#F59E0B" />
+  <rect x="320" y="208" width="96" height="96" rx="20" fill="#E2E8F0" />
+  <rect x="96" y="320" width="96" height="96" rx="20" fill="#059669" />
+  <rect x="208" y="320" width="96" height="96" rx="20" fill="#E2E8F0" />
+  <rect x="320" y="320" width="96" height="96" rx="20" fill="#2563EB" />
+  <!-- Center star -->
+  <polygon points="256,226 265,246 286,248 270,262 275,283 256,272 237,283 242,262 226,248 247,246" fill="#FFFFFF" />
+</svg>

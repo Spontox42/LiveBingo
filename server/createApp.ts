@@ -10,6 +10,7 @@ import {
   type ServerToClientEvents,
 } from '../shared/protocol.ts';
 import { isOriginAllowed, parseAllowedOrigins } from './originPolicy.ts';
+import { SlidingWindowRateLimiter } from './rateLimiter.ts';
 import { RoomManager } from './roomManager.ts';
 import {
   createOwnerDriveFolder,
@@ -26,6 +27,16 @@ export interface CreateBingoServerOptions {
   appUrl?: string;
   presenceFlushIntervalMs?: number;
   allowMissingOrigin?: boolean;
+  /** Limite d'événements Socket.IO par connexion (défaut : 40 / 10 s) */
+  connectionRateLimit?: { maxRequests: number; windowMs: number };
+  /** Limite de créations de salles par IP/connexion (défaut : 6 / 10 min) */
+  roomCreateRateLimit?: { maxRequests: number; windowMs: number };
+  /** Intervalle minimal entre deux nettoyages Drive (défaut : 1 h) */
+  cleanupIntervalMs?: number;
+  /** Durée d'inactivité avant suppression (défaut : 30 jours) */
+  inactiveMaxAgeMs?: number;
+  /** Suppression définitive (true) ou mise à la corbeille (false, défaut) */
+  deletePermanently?: boolean;
 }
 
 export interface BingoServerInstance {
@@ -39,14 +50,24 @@ export interface BingoServerInstance {
 function extractBearerToken(req: Request): string | null {
   const header = req.headers.authorization;
   if (!header || typeof header !== 'string') return null;
-  const match = /^Bearer\s+(.+)$/i.exec(header.trim());
+  const match = /^Bearer\s+([^\s]{10,4096})$/i.exec(header.trim());
   return match?.[1]?.trim() || null;
+}
+
+function getClientIp(req: http.IncomingMessage): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    const first = forwarded.split(',')[0]?.trim();
+    if (first) return first;
+  }
+  return req.socket?.remoteAddress || 'unknown';
 }
 
 export function createBingoServer(options: CreateBingoServerOptions): BingoServerInstance {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '256kb' }));
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '128kb' }));
 
   const allowedOrigins = parseAllowedOrigins(
     options.allowedOrigins ?? process.env.ALLOWED_ORIGINS
@@ -54,15 +75,42 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
   const appUrl = options.appUrl ?? process.env.APP_URL;
   const allowMissingOrigin = options.allowMissingOrigin ?? false;
 
-  // CORS strict pour les appels REST cross-origin (ex: client sur GitHub Pages / Android)
+  const restLimiter = new SlidingWindowRateLimiter({
+    maxRequests: 30,
+    windowMs: 60_000,
+  });
+  const connectionLimiter = new SlidingWindowRateLimiter({
+    maxRequests: options.connectionRateLimit?.maxRequests ?? 40,
+    windowMs: options.connectionRateLimit?.windowMs ?? 10_000,
+  });
+  const roomCreateLimiter = new SlidingWindowRateLimiter({
+    maxRequests: options.roomCreateRateLimit?.maxRequests ?? 6,
+    windowMs: options.roomCreateRateLimit?.windowMs ?? 10 * 60_000,
+  });
+
+  // En-têtes de sécurité de base (compatibles iframe preview) + CORS strict
   app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+
     const origin = req.headers.origin;
-    if (origin && isOriginAllowed(req, allowedOrigins, { appUrl, allowMissingOrigin: true })) {
-      res.setHeader('Access-Control-Allow-Origin', origin);
-      res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    if (origin) {
+      const allowed = isOriginAllowed(req, allowedOrigins, {
+        appUrl,
+        allowMissingOrigin: false,
+      });
+      if (allowed) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      } else if (req.path.startsWith('/api/') && req.method !== 'GET' && req.method !== 'HEAD') {
+        res.status(403).json({ ok: false, error: 'Origine non autorisée.' });
+        return;
+      }
     }
+
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
@@ -70,19 +118,40 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     next();
   });
 
+  // Limitation de débit sur les endpoints d'administration Drive
+  app.use('/api/owner/drive', (req, res, next) => {
+    const decision = restLimiter.consume(getClientIp(req));
+    if (!decision.allowed) {
+      res.setHeader('Retry-After', String(Math.ceil(decision.retryAfterMs / 1000)));
+      res.status(429).json({
+        ok: false,
+        error: 'Trop de requêtes. Patientez quelques instants avant de réessayer.',
+      });
+      return;
+    }
+    next();
+  });
+
+  const deletePermanently =
+    options.deletePermanently ??
+    (process.env.DRIVE_DELETE_PERMANENTLY?.trim().toLowerCase() === 'true');
+
   const roomManager = new RoomManager(options.store, {
     presenceFlushIntervalMs: options.presenceFlushIntervalMs,
+    cleanupIntervalMs: options.cleanupIntervalMs,
+    inactiveMaxAgeMs: options.inactiveMaxAgeMs,
+    deletePermanently,
   });
 
   // -------------------------------------------------------------------------
-  // API REST : santé et configuration Drive du propriétaire
+  // API REST : santé (sans aucun secret ni folderId) & configuration Drive propriétaire
   // -------------------------------------------------------------------------
 
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       ok: true,
       protocolVersion: PROTOCOL_VERSION,
-      storage: options.store.getStatus(),
+      storage: options.store.getPublicStatus(),
     });
   });
 
@@ -145,8 +214,8 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
       return;
     }
     const folderId = typeof req.body?.folderId === 'string' ? req.body.folderId.trim() : '';
-    if (!folderId) {
-      res.status(400).json({ ok: false, error: 'Identifiant de dossier requis.' });
+    if (!folderId || !/^[a-zA-Z0-9_-]{5,128}$/.test(folderId)) {
+      res.status(400).json({ ok: false, error: 'Identifiant de dossier invalide.' });
       return;
     }
 
@@ -177,7 +246,7 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
 
       res.json({
         ok: true,
-        storage: options.store.getStatus(),
+        storage: options.store.getPublicStatus(),
         verification,
       });
     } catch (err) {
@@ -187,17 +256,43 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     }
   });
 
-  app.post('/api/owner/drive/test', async (_req: Request, res: Response) => {
+  app.post('/api/owner/drive/test', async (req: Request, res: Response) => {
     if (!options.store.isConfigured()) {
       res.status(400).json({ ok: false, error: 'Google Drive non configuré.' });
       return;
     }
+
+    const status = options.store.getStatus();
+    // Empêche tout visiteur non authentifié de déclencher des écritures de diagnostic Drive
+    if (status.mode === 'drive-owner-session') {
+      const token = extractBearerToken(req);
+      if (!token) {
+        res.status(401).json({ ok: false, error: 'Authentification propriétaire requise.' });
+        return;
+      }
+      try {
+        await validateOwnerAccessToken(token);
+      } catch {
+        res.status(401).json({ ok: false, error: 'Jeton Google Drive invalide.' });
+        return;
+      }
+    } else if (
+      status.mode === 'drive-env' &&
+      process.env.ENABLE_DRIVE_TEST_ENDPOINT !== 'true'
+    ) {
+      res.status(403).json({
+        ok: false,
+        error: 'Le test Drive à distance est désactivé en mode serveur autonome.',
+      });
+      return;
+    }
+
     try {
       const verification = await options.store.testRoundTrip();
       res.status(verification.ok ? 200 : 502).json({
         ok: verification.ok,
         verification,
-        storage: options.store.getStatus(),
+        storage: options.store.getPublicStatus(),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Échec du test Drive.';
@@ -219,7 +314,7 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
       await validateOwnerAccessToken(token);
       options.store.clearOwnerSession();
       roomManager.clearCache();
-      res.json({ ok: true, storage: options.store.getStatus() });
+      res.json({ ok: true, storage: options.store.getPublicStatus() });
     } catch {
       res.status(401).json({ ok: false, error: 'Jeton Google Drive invalide.' });
     }
@@ -234,6 +329,7 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
   const io = new SocketIOServer<ClientToServerEvents, ServerToClientEvents>(httpServer, {
     transports: ['websocket'],
     allowUpgrades: false,
+    maxHttpBufferSize: 128 * 1024, // 128 Ko max par message WebSocket
     allowRequest: (req, callback) => {
       const allowed = isOriginAllowed(req, allowedOrigins, {
         appUrl,
@@ -259,18 +355,90 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
 
   io.on('connection', (socket) => {
     const joinedRooms = new Map<string, string>(); // roomCode -> playerId
+    const clientIp = getClientIp(socket.request);
+
+    const checkConnectionRate = (ack?: (res: never) => void): boolean => {
+      const decision = connectionLimiter.consume(socket.id);
+      if (!decision.allowed) {
+        if (typeof ack === 'function') {
+          (ack as (res: unknown) => void)({
+            ok: false,
+            code: 'RATE_LIMITED',
+            error: 'Trop de requêtes sur cette connexion. Patientez quelques secondes.',
+          });
+        }
+        return false;
+      }
+      return true;
+    };
+
+    const checkRoomCreateRate = (ack?: (res: never) => void): boolean => {
+      const decision = roomCreateLimiter.consume(clientIp);
+      if (!decision.allowed) {
+        const retrySec = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
+        if (typeof ack === 'function') {
+          (ack as (res: unknown) => void)({
+            ok: false,
+            code: 'RATE_LIMITED',
+            error: `Trop de salles créées récemment. Réessayez dans ${retrySec} s.`,
+            meta: { retryAfterSeconds: String(retrySec) },
+          });
+        }
+        return false;
+      }
+      return true;
+    };
 
     socket.on('room:create', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
+      if (!checkRoomCreateRate(ack as (res: never) => void)) return;
       const result = await roomManager.createRoom(payload);
       if (typeof ack === 'function') ack(result);
     });
 
     socket.on('room:inspect', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
       const result = await roomManager.inspectRoom(payload);
       if (typeof ack === 'function') ack(result);
     });
 
+    // Mode TV lecture seule : rejoint le canal temps réel sans jamais s'inscrire ni être compté comme joueur
+    socket.on('room:watch', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
+      const result = await roomManager.inspectRoom({
+        code: typeof payload?.code === 'string' ? payload.code : '',
+      });
+      if (!result.ok) {
+        if (typeof ack === 'function') ack(result);
+        return;
+      }
+      const code = normalizeRoomCode(result.room.code);
+      await socket.join(`room:${code}`);
+      if (typeof ack === 'function') {
+        ack({ ok: true, room: result.room });
+      }
+    });
+
+    socket.on('room:leave', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
+      const code = normalizeRoomCode(typeof payload?.code === 'string' ? payload.code : '');
+      if (code) {
+        await socket.leave(`room:${code}`);
+        const playerId = joinedRooms.get(code);
+        if (playerId) {
+          joinedRooms.delete(code);
+          roomManager.markSocketOffline(code, playerId, socket.id);
+          const snapshot = roomManager.getPresenceSnapshot(code);
+          io.to(`room:${code}`).emit('room:presence', { code, ...snapshot });
+        }
+      }
+      if (typeof ack === 'function') {
+        ack({ ok: true, left: true });
+      }
+    });
+
     socket.on('room:join', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
       const result = await roomManager.joinRoom(payload);
       if (!result.ok) {
         if (typeof ack === 'function') ack(result);
@@ -290,7 +458,6 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
       const refreshedSelf =
         refreshedPlayers.find((p) => p.id === result.self.id) ?? { ...result.self, online: true };
 
-      // Diffuse la liste des joueurs à jour aux autres membres de la salle
       socket.to(`room:${code}`).emit('player:updated', {
         code,
         player: refreshedSelf,
@@ -310,6 +477,7 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     });
 
     socket.on('player:update', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
       const result = await roomManager.updatePlayer(payload);
       if (!result.ok) {
         if (typeof ack === 'function') ack(result);
@@ -329,6 +497,7 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     });
 
     socket.on('cell:claim', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
       const result = await roomManager.claimCell(payload);
       if (!result.ok) {
         if (typeof ack === 'function') ack(result);
@@ -356,6 +525,7 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     });
 
     socket.on('cell:unclaim', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
       const result = await roomManager.unclaimCell(payload);
       if (!result.ok) {
         if (typeof ack === 'function') ack(result);
@@ -382,18 +552,25 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     });
 
     socket.on('presence:ping', (payload, ack) => {
-      const code = normalizeRoomCode(payload?.code ?? '');
-      const serverTime = roomManager.recordPresencePing(code, payload?.playerId ?? '');
-      if (code) {
-        const snapshot = roomManager.getPresenceSnapshot(code);
-        io.to(`room:${code}`).emit('room:presence', { code, ...snapshot });
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
+      const code = normalizeRoomCode(typeof payload?.code === 'string' ? payload.code : '');
+      const joinedPlayerId = code ? joinedRooms.get(code) : undefined;
+      if (!code || !joinedPlayerId || joinedPlayerId !== payload?.playerId) {
+        if (typeof ack === 'function') {
+          ack({ ok: true, serverTime: new Date().toISOString() });
+        }
+        return;
       }
+      const serverTime = roomManager.recordPresencePing(code, joinedPlayerId);
+      const snapshot = roomManager.getPresenceSnapshot(code);
+      io.to(`room:${code}`).emit('room:presence', { code, ...snapshot });
       if (typeof ack === 'function') {
         ack({ ok: true, serverTime });
       }
     });
 
     socket.on('reaction:send', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
       const result = await roomManager.sendReaction(payload);
       if (!result.ok) {
         if (typeof ack === 'function') ack(result);
@@ -414,13 +591,15 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     });
 
     socket.on('room:resync', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
       const result = await roomManager.resyncRoom(payload);
       if (result.ok) {
         const code = normalizeRoomCode(result.room.code);
         await socket.join(`room:${code}`);
         joinedRooms.set(code, payload.playerId);
         const onlinePlayerIds = roomManager.markSocketOnline(code, payload.playerId, socket.id);
-        io.to(`room:${code}`).emit('room:presence', { code, onlinePlayerIds });
+        const snapshot = roomManager.getPresenceSnapshot(code);
+        io.to(`room:${code}`).emit('room:presence', { code, ...snapshot });
         result.room.players = result.room.players.map((p) => ({
           ...p,
           online: !p.excluded && onlinePlayerIds.includes(p.id),
@@ -430,10 +609,11 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     });
 
     // -----------------------------------------------------------------------
-    // Actions Admin — Étape 2 (toutes vérifiées côté serveur via adminKey)
+    // Actions Admin — Étapes 2 & 3 (toutes vérifiées côté serveur via adminKey)
     // -----------------------------------------------------------------------
 
     socket.on('room:update_meta', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
       const result = await roomManager.updateRoomMeta(payload);
       if (result.ok) {
         const code = normalizeRoomCode(result.room.code);
@@ -443,6 +623,7 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     });
 
     socket.on('room:update_cell', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
       const result = await roomManager.updateCell(payload);
       if (!result.ok) {
         if (typeof ack === 'function') ack(result);
@@ -471,6 +652,7 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     });
 
     socket.on('room:update_grid', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
       const result = await roomManager.updateGrid(payload);
       if (result.ok) {
         const code = normalizeRoomCode(result.room.code);
@@ -480,6 +662,7 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     });
 
     socket.on('room:shuffle', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
       const result = await roomManager.shuffleGrid(payload);
       if (result.ok) {
         const code = normalizeRoomCode(result.room.code);
@@ -489,11 +672,14 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     });
 
     socket.on('room:duplicate', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
+      if (!checkRoomCreateRate(ack as (res: never) => void)) return;
       const result = await roomManager.duplicateRoom(payload);
       if (typeof ack === 'function') ack(result);
     });
 
     socket.on('admin:rename_player', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
       const result = await roomManager.renamePlayer(payload);
       if (!result.ok) {
         if (typeof ack === 'function') ack(result);
@@ -511,13 +697,13 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     });
 
     socket.on('admin:kick_player', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
       const result = await roomManager.kickPlayer(payload);
       if (!result.ok) {
         if (typeof ack === 'function') ack(result);
         return;
       }
       const code = normalizeRoomCode(result.room.code);
-      // Notifie et retire immédiatement les sockets du joueur exclu
       for (const targetSocketId of result.kickedSocketIds) {
         const targetSocket = io.sockets.sockets.get(targetSocketId);
         if (targetSocket) {
@@ -529,8 +715,8 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
           await targetSocket.leave(`room:${code}`);
         }
       }
-      const onlinePlayerIds = roomManager.getOnlinePlayerIds(code);
-      io.to(`room:${code}`).emit('room:presence', { code, onlinePlayerIds });
+      const snapshot = roomManager.getPresenceSnapshot(code);
+      io.to(`room:${code}`).emit('room:presence', { code, ...snapshot });
       io.to(`room:${code}`).emit('room:state', { room: result.room });
 
       if (typeof ack === 'function') {
@@ -542,11 +728,8 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
       }
     });
 
-    // -----------------------------------------------------------------------
-    // Actions Admin — Étape 3 : règles, approbation, état/chrono, nouvelle manche
-    // -----------------------------------------------------------------------
-
     socket.on('admin:update_rules', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
       const result = await roomManager.updateRules(payload);
       if (result.ok) {
         const code = normalizeRoomCode(result.room.code);
@@ -556,6 +739,7 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     });
 
     socket.on('admin:review_claim', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
       const result = await roomManager.reviewClaim(payload);
       if (!result.ok) {
         if (typeof ack === 'function') ack(result);
@@ -582,6 +766,7 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     });
 
     socket.on('admin:update_status', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
       const result = await roomManager.updateStatus(payload);
       if (result.ok) {
         const code = normalizeRoomCode(result.room.code);
@@ -591,6 +776,7 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     });
 
     socket.on('room:new_round', async (payload, ack) => {
+      if (!checkConnectionRate(ack as (res: never) => void)) return;
       const result = await roomManager.startNewRound(payload);
       if (result.ok) {
         const code = normalizeRoomCode(result.room.code);
@@ -600,6 +786,7 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     });
 
     socket.on('disconnect', () => {
+      connectionLimiter.deleteKey(socket.id);
       for (const [code, playerId] of joinedRooms.entries()) {
         roomManager.markSocketOffline(code, playerId, socket.id);
         const snapshot = roomManager.getPresenceSnapshot(code);

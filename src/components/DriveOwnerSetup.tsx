@@ -12,9 +12,6 @@ import { ConfirmModal } from './ConfirmModal.tsx';
 export interface ServerStorageStatus {
   mode: 'drive-env' | 'drive-owner-session' | 'memory-test' | 'unconfigured';
   configured: boolean;
-  folderId: string | null;
-  folderName: string | null;
-  ownerEmail: string | null;
 }
 
 interface DriveFolderItem {
@@ -199,11 +196,17 @@ export function DriveOwnerSetup({ storage, onStorageUpdated }: DriveOwnerSetupPr
   };
 
   const executeDriveTest = async () => {
+    const token = getOwnerAccessToken();
     setBusy(true);
     setError(null);
     try {
+      const headers: Record<string, string> = {};
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
       const res = await fetch(`${apiBase}/api/owner/drive/test`, {
         method: 'POST',
+        headers,
       });
       const data = (await res.json()) as {
         ok: boolean;
@@ -252,70 +255,31 @@ export function DriveOwnerSetup({ storage, onStorageUpdated }: DriveOwnerSetupPr
 
   if (storage?.mode === 'drive-env') {
     return (
-      <div className="rounded-2xl bg-white border border-slate-200 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 text-sm text-slate-700">
-          <HardDrive className="w-4 h-4 text-emerald-700 shrink-0" />
-          <span className="font-medium text-slate-900">Stockage Google Drive serveur actif</span>
-          <span aria-hidden="true" className="text-slate-300">
+      <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2.5 text-sm text-slate-700 dark:text-slate-300">
+          <HardDrive className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0" />
+          <span className="font-medium text-slate-900 dark:text-slate-100">
+            Stockage Google Drive serveur actif
+          </span>
+          <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
             ·
           </span>
-          <span className="text-slate-500">Aucun compte requis pour les joueurs</span>
+          <span className="text-slate-500 dark:text-slate-400">
+            Aucun compte requis pour les joueurs
+          </span>
         </div>
-        <button
-          type="button"
-          onClick={() => setPendingAction({ type: 'test-drive' })}
-          disabled={busy}
-          className="min-h-[40px] px-3 py-1.5 text-xs font-semibold text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap"
-        >
-          Tester l’écriture Drive
-        </button>
-
-        {verification && (
-          <p
-            className={`w-full text-xs ${
-              verification.ok ? 'text-emerald-700' : 'text-red-600'
-            }`}
-          >
-            {verification.message}
-          </p>
-        )}
-
-        <ConfirmModal
-          open={pendingAction?.type === 'test-drive'}
-          title="Tester l’écriture sur Google Drive ?"
-          description="Un fichier temporaire de diagnostic sera créé, relu, mis à jour (avec contrôle ETag) puis supprimé dans votre dossier Google Drive configuré."
-          confirmLabel="Lancer le test"
-          busy={busy}
-          onCancel={() => setPendingAction(null)}
-          onConfirm={() => {
-            setPendingAction(null);
-            void executeDriveTest();
-          }}
-        />
       </div>
     );
   }
 
   if (storage?.configured && !expanded) {
     return (
-      <div className="rounded-2xl bg-white border border-slate-200 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2 text-sm text-slate-700 min-w-0">
-          <Check className="w-4 h-4 text-emerald-700 shrink-0" />
-          <span className="font-semibold text-slate-900">Google Drive connecté</span>
-          <span aria-hidden="true" className="text-slate-300">
-            ·
+      <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2 text-sm text-slate-700 dark:text-slate-300 min-w-0">
+          <Check className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0" />
+          <span className="font-semibold text-slate-900 dark:text-slate-100">
+            Google Drive connecté (portée minimale drive.file)
           </span>
-          <span className="truncate text-slate-600">
-            Dossier : {storage.folderName ?? storage.folderId}
-          </span>
-          {storage.ownerEmail && (
-            <>
-              <span aria-hidden="true" className="text-slate-300">
-                ·
-              </span>
-              <span className="truncate text-slate-500">{storage.ownerEmail}</span>
-            </>
-          )}
         </div>
         <div className="flex items-center gap-2">
           <button

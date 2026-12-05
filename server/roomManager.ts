@@ -91,12 +91,15 @@ import {
   generateAdminKey,
   generateEventId,
   generateRoomCode,
+  hashPassword,
   hashToken,
   verifyToken,
 } from './crypto.ts';
 import {
+  DriveRateLimitError,
   EtagConflictError,
   StorageNotConfiguredError,
+  type CleanupInactiveResult,
   type RoomStore,
   type StoredRoom,
 } from './storage/types.ts';
@@ -110,7 +113,12 @@ interface CachedRoom {
 }
 
 const DEFAULT_PRESENCE_FLUSH_INTERVAL_MS = 3 * 60 * 1000; // 3 minutes
+const DEFAULT_CLEANUP_INTERVAL_MS = 60 * 60 * 1000; // 1 heure max entre deux nettoyages
+const DEFAULT_INACTIVE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 jours d'inactivité
+const MAX_STORED_EVENTS = 1000;
+const MAX_CACHED_ROOMS = 250;
 const MAX_ETAG_RETRIES = 3;
+const VALID_PLAYER_ID_RE = /^[a-zA-Z0-9_-]{8,80}$/;
 
 function fail(
   code: AckError['code'],
@@ -122,6 +130,56 @@ function fail(
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function stripControlChars(raw: string): string {
+  return raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
+}
+
+function validatePlayerId(raw: unknown): { ok: true; value: string } | AckError {
+  if (typeof raw !== 'string') {
+    return fail('INVALID_PAYLOAD', 'Identifiant joueur invalide.');
+  }
+  const trimmed = raw.trim();
+  if (!VALID_PLAYER_ID_RE.test(trimmed)) {
+    return fail('INVALID_PAYLOAD', 'Identifiant joueur invalide.');
+  }
+  return { ok: true, value: trimmed };
+}
+
+function validatePlayerSecret(raw: unknown): { ok: true; value: string } | AckError {
+  if (typeof raw !== 'string' || raw.length < 16 || raw.length > 160) {
+    return fail('INVALID_PAYLOAD', 'Secret joueur invalide.');
+  }
+  return { ok: true, value: raw };
+}
+
+function validateDescription(raw: unknown): { ok: true; value: string } | AckError {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: '' };
+  }
+  if (typeof raw !== 'string') {
+    return fail('INVALID_PAYLOAD', 'Format de description invalide.');
+  }
+  const cleaned = stripControlChars(raw).trim();
+  if (cleaned.length > DESCRIPTION_MAX_LENGTH) {
+    return fail(
+      'INVALID_PAYLOAD',
+      `La description ne peut pas dépasser ${DESCRIPTION_MAX_LENGTH} caractères.`
+    );
+  }
+  return { ok: true, value: cleaned };
+}
+
+function appendRoomEvent(room: RoomData, event: RoomEvent): void {
+  room.events.push(event);
+  if (room.events.length > MAX_STORED_EVENTS) {
+    room.events.splice(0, room.events.length - MAX_STORED_EVENTS);
+  }
 }
 
 function validateMaxPlayers(raw: unknown): { ok: true; value: number | null } | AckError {
@@ -145,7 +203,7 @@ function validatePasswordInput(raw: unknown): { ok: true; value: string | null }
   if (typeof raw !== 'string') {
     return fail('INVALID_PAYLOAD', 'Format de mot de passe invalide.');
   }
-  const trimmed = raw.trim();
+  const trimmed = stripControlChars(raw).trim();
   if (trimmed.length === 0) {
     return { ok: true, value: null };
   }
@@ -173,9 +231,11 @@ function validateCellsList(
   for (let i = 0; i < expected; i += 1) {
     const item = rawCells[i] as { text?: unknown; emoji?: unknown } | undefined;
     const isCenter = centerIdx !== null && i === centerIdx;
-    const rawText = typeof item?.text === 'string' ? item.text.trim() : '';
+    const rawText = typeof item?.text === 'string' ? stripControlChars(item.text).trim() : '';
     const rawEmoji =
-      typeof item?.emoji === 'string' ? item.emoji.trim().slice(0, CELL_EMOJI_MAX_LENGTH) : '';
+      typeof item?.emoji === 'string'
+        ? stripControlChars(item.emoji).trim().slice(0, CELL_EMOJI_MAX_LENGTH)
+        : '';
 
     const text = rawText || (isCenter ? DEFAULT_FREE_CENTER_TEXT : '');
     const emoji = rawEmoji || (isCenter && !rawText ? DEFAULT_FREE_CENTER_EMOJI : '');
@@ -192,17 +252,31 @@ function validateCellsList(
   return { ok: true, proposals };
 }
 
-function validatePoolList(rawPool: unknown): GridProposal[] {
-  if (!Array.isArray(rawPool)) return [];
+function validatePoolList(rawPool: unknown): { ok: true; pool: GridProposal[] } | AckError {
+  if (rawPool === undefined || rawPool === null) {
+    return { ok: true, pool: [] };
+  }
+  if (!Array.isArray(rawPool)) {
+    return fail('INVALID_PAYLOAD', 'Format de réserve de propositions invalide.');
+  }
+  if (rawPool.length > MAX_POOL_ITEMS) {
+    return fail(
+      'INVALID_PAYLOAD',
+      `La réserve ne peut pas dépasser ${MAX_POOL_ITEMS} propositions.`
+    );
+  }
   const out: GridProposal[] = [];
   for (const item of rawPool) {
-    const clean = sanitizeProposal((item ?? {}) as { text?: unknown; emoji?: unknown });
+    const obj = isPlainObject(item) ? item : {};
+    const clean = sanitizeProposal({
+      text: typeof obj.text === 'string' ? stripControlChars(obj.text) : '',
+      emoji: typeof obj.emoji === 'string' ? stripControlChars(obj.emoji) : '',
+    });
     if (clean.text.length > 0) {
       out.push(clean);
-      if (out.length >= MAX_POOL_ITEMS) break;
     }
   }
-  return out;
+  return { ok: true, pool: out };
 }
 
 const VALID_ROOM_STATUSES: readonly RoomStatus[] = ['waiting', 'active', 'paused', 'finished'];
@@ -351,6 +425,13 @@ function normalizeRoomData(room: RoomData): RoomData {
   };
 }
 
+export interface RoomManagerOptions {
+  presenceFlushIntervalMs?: number;
+  cleanupIntervalMs?: number;
+  inactiveMaxAgeMs?: number;
+  deletePermanently?: boolean;
+}
+
 export class RoomManager {
   private readonly store: RoomStore;
   private readonly cache = new Map<string, CachedRoom>();
@@ -360,12 +441,26 @@ export class RoomManager {
   /** Éphémère : `${code}:${playerId}` -> timestamp ms de la dernière réaction emoji */
   private readonly lastReactionAtMs = new Map<string, number>();
   private readonly presenceFlushIntervalMs: number;
+  private readonly cleanupIntervalMs: number;
+  private readonly inactiveMaxAgeMs: number;
+  private readonly deletePermanently: boolean;
+  private lastCleanupAtMs = 0;
+  private cleanupInFlight: Promise<CleanupInactiveResult | null> | null = null;
   private flushTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(store: RoomStore, options?: { presenceFlushIntervalMs?: number }) {
+  constructor(store: RoomStore, options?: RoomManagerOptions) {
     this.store = store;
     this.presenceFlushIntervalMs =
       options?.presenceFlushIntervalMs ?? DEFAULT_PRESENCE_FLUSH_INTERVAL_MS;
+    this.cleanupIntervalMs = Math.max(
+      0,
+      options?.cleanupIntervalMs ?? DEFAULT_CLEANUP_INTERVAL_MS
+    );
+    this.inactiveMaxAgeMs = Math.max(
+      1_000,
+      options?.inactiveMaxAgeMs ?? DEFAULT_INACTIVE_MAX_AGE_MS
+    );
+    this.deletePermanently = Boolean(options?.deletePermanently);
 
     this.flushTimer = setInterval(() => {
       void this.flushDirtyPresence();
@@ -384,6 +479,52 @@ export class RoomManager {
 
   clearCache(): void {
     this.cache.clear();
+  }
+
+  /**
+   * Déclenche le nettoyage des salles inactives depuis 30 jours dans GOOGLE_DRIVE_FOLDER_ID,
+   * strictement limité à au plus une exécution par heure.
+   */
+  async maybeRunInactiveCleanup(nowMs = Date.now()): Promise<CleanupInactiveResult | null> {
+    if (!this.store.isConfigured()) return null;
+    if (this.cleanupInFlight) return this.cleanupInFlight;
+    if (this.lastCleanupAtMs > 0 && nowMs - this.lastCleanupAtMs < this.cleanupIntervalMs) {
+      return null;
+    }
+
+    this.lastCleanupAtMs = nowMs;
+    const cutoffIso = new Date(nowMs - this.inactiveMaxAgeMs).toISOString();
+
+    const task = (async (): Promise<CleanupInactiveResult | null> => {
+      try {
+        const result = await this.store.cleanupInactiveRooms(cutoffIso, {
+          permanent: this.deletePermanently,
+        });
+        for (const removedCode of result.removedRoomCodes) {
+          this.cache.delete(removedCode);
+        }
+        return result;
+      } catch {
+        // Ne bloque jamais la création d'une salle sur une erreur temporaire de nettoyage
+        return null;
+      } finally {
+        this.cleanupInFlight = null;
+      }
+    })();
+
+    this.cleanupInFlight = task;
+    return task;
+  }
+
+  private pruneIdleCache(): void {
+    if (this.cache.size <= MAX_CACHED_ROOMS) return;
+    for (const code of this.cache.keys()) {
+      if (this.cache.size <= MAX_CACHED_ROOMS) break;
+      const hasOnline = (this.onlineSockets.get(code)?.size ?? 0) > 0;
+      if (!hasOnline) {
+        this.cache.delete(code);
+      }
+    }
   }
 
   /**
@@ -509,12 +650,19 @@ export class RoomManager {
   async sendReaction(
     payload: ReactionSendPayload
   ): Promise<({ ok: true } & ReactionReceivedEvent) | AckError> {
-    const code = normalizeRoomCode(payload?.code ?? '');
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile invalide.');
+    }
+    const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
     if (code.length !== ROOM_CODE_LENGTH) {
       return fail('INVALID_PAYLOAD', 'Code de salle invalide.');
     }
+    const playerIdCheck = validatePlayerId(payload.playerId);
+    if (!playerIdCheck.ok) return playerIdCheck;
+    const playerSecretCheck = validatePlayerSecret(payload.playerSecret);
+    if (!playerSecretCheck.ok) return playerSecretCheck;
 
-    const emoji = typeof payload?.emoji === 'string' ? payload.emoji.trim() : '';
+    const emoji = typeof payload.emoji === 'string' ? payload.emoji.trim() : '';
     if (!emoji || !(REACTION_EMOJIS as readonly string[]).includes(emoji)) {
       return fail('INVALID_PAYLOAD', 'Réaction emoji non reconnue.');
     }
@@ -632,6 +780,7 @@ export class RoomManager {
       presenceDirty: false,
     };
     this.cache.set(code, cached);
+    this.pruneIdleCache();
     return cached;
   }
 
@@ -742,6 +891,9 @@ export class RoomManager {
     if (err instanceof StorageNotConfiguredError) {
       return fail('STORAGE_NOT_CONFIGURED', err.message);
     }
+    if (err instanceof DriveRateLimitError) {
+      return fail('RATE_LIMITED', err.message);
+    }
     const message =
       err instanceof Error ? err.message : 'Erreur de communication avec Google Drive.';
     return fail('STORAGE_ERROR', message);
@@ -758,8 +910,11 @@ export class RoomManager {
         'Google Drive n’est pas encore connecté. Connectez le Drive du propriétaire ou configurez les variables serveur.'
       );
     }
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile de création invalide.');
+    }
 
-    const title = typeof payload?.title === 'string' ? payload.title.trim() : '';
+    const title = typeof payload.title === 'string' ? stripControlChars(payload.title).trim() : '';
     if (title.length < 1 || title.length > TITLE_MAX_LENGTH) {
       return fail(
         'INVALID_PAYLOAD',
@@ -767,10 +922,9 @@ export class RoomManager {
       );
     }
 
-    const description =
-      typeof payload?.description === 'string'
-        ? payload.description.trim().slice(0, DESCRIPTION_MAX_LENGTH)
-        : '';
+    const descCheck = validateDescription(payload.description);
+    if (!descCheck.ok) return descCheck;
+    const description = descCheck.value;
 
     const rawSize = payload.size ?? 5;
     if (!isValidGridSize(rawSize)) {
@@ -788,16 +942,24 @@ export class RoomManager {
     const cellsCheck = validateCellsList(size, freeCenter, payload.cells);
     if (!cellsCheck.ok) return cellsCheck;
 
-    const pool = validatePoolList(payload.pool);
+    const poolCheck = validatePoolList(payload.pool);
+    if (!poolCheck.ok) return poolCheck;
+    const pool = poolCheck.pool;
     const roomCells = proposalsToRoomCells(size, freeCenter, cellsCheck.proposals);
 
     const adminKey = generateAdminKey();
     const adminKeyHash = hashToken(adminKey);
-    const passwordHash = passwordCheck.value ? hashToken(passwordCheck.value) : null;
+    const passwordHash = passwordCheck.value ? hashPassword(passwordCheck.value) : null;
 
+    if (payload.initialStatus !== undefined && !isRoomStatus(payload.initialStatus)) {
+      return fail('INVALID_PAYLOAD', 'État initial de partie invalide.');
+    }
     const initialStatus: RoomStatus = isRoomStatus(payload.initialStatus)
       ? payload.initialStatus
       : 'active';
+
+    // Nettoyage automatique des salles inactives > 30 jours (au plus 1 fois par heure, non bloquant)
+    void this.maybeRunInactiveCleanup();
 
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const code = generateRoomCode();
@@ -852,6 +1014,7 @@ export class RoomManager {
           lastPersistedAtMs: Date.now(),
           presenceDirty: false,
         });
+        this.pruneIdleCache();
         return {
           ok: true,
           code,
@@ -876,8 +1039,11 @@ export class RoomManager {
         'Google Drive n’est pas encore connecté. Connectez le Drive du propriétaire ou configurez les variables serveur.'
       );
     }
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile invalide.');
+    }
 
-    const code = normalizeRoomCode(payload?.code ?? '');
+    const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
     if (code.length !== ROOM_CODE_LENGTH) {
       return fail('INVALID_PAYLOAD', 'Le code de salle doit comporter 6 caractères.');
     }
@@ -890,11 +1056,12 @@ export class RoomManager {
         }
 
         const isAdmin = Boolean(
-          payload.adminKey && verifyToken(payload.adminKey, cached.data.adminKeyHash)
+          typeof payload.adminKey === 'string' &&
+            verifyToken(payload.adminKey, cached.data.adminKeyHash)
         );
         const publicRoom = this.toPublicRoomState(cached.data);
         let knownPlayer: PublicPlayer | null = null;
-        if (payload.playerId && payload.playerSecret) {
+        if (typeof payload.playerId === 'string' && typeof payload.playerSecret === 'string') {
           const found = cached.data.players.find((p) => p.id === payload.playerId);
           if (found && !found.excluded && verifyToken(payload.playerSecret, found.secretHash)) {
             knownPlayer = publicRoom.players.find((p) => p.id === found.id) ?? null;
@@ -914,16 +1081,17 @@ export class RoomManager {
   }
 
   async joinRoom(payload: RoomJoinPayload): Promise<RoomJoinAck> {
-    const code = normalizeRoomCode(payload?.code ?? '');
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile invalide.');
+    }
+    const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
     if (code.length !== ROOM_CODE_LENGTH) {
       return fail('INVALID_PAYLOAD', 'Code de salle invalide.');
     }
-    if (!payload.playerId || payload.playerId.trim().length < 8 || payload.playerId.length > 80) {
-      return fail('INVALID_PAYLOAD', 'Identifiant joueur invalide.');
-    }
-    if (!payload.playerSecret || payload.playerSecret.length < 16 || payload.playerSecret.length > 160) {
-      return fail('INVALID_PAYLOAD', 'Secret joueur invalide.');
-    }
+    const playerIdCheck = validatePlayerId(payload.playerId);
+    if (!playerIdCheck.ok) return playerIdCheck;
+    const playerSecretCheck = validatePlayerSecret(payload.playerSecret);
+    if (!playerSecretCheck.ok) return playerSecretCheck;
 
     return this.withRoomLock(code, async () => {
       const outcome = await this.mutateRoomWithRetry<{
@@ -1002,7 +1170,7 @@ export class RoomManager {
         };
         room.players.push(newPlayer);
         room.lastActivityAt = now;
-        room.events.push({
+        appendRoomEvent(room, {
           id: generateEventId(),
           round: room.currentRound,
           type: 'player_joined',
@@ -1037,12 +1205,21 @@ export class RoomManager {
   async updatePlayer(
     payload: PlayerUpdatePayload
   ): Promise<PlayerUpdateAck & { lastActivityAt?: string }> {
-    const code = normalizeRoomCode(payload?.code ?? '');
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile invalide.');
+    }
+    const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
     if (code.length !== ROOM_CODE_LENGTH) {
       return fail('INVALID_PAYLOAD', 'Code de salle invalide.');
     }
+    const playerIdCheck = validatePlayerId(payload.playerId);
+    if (!playerIdCheck.ok) return playerIdCheck;
+    const playerSecretCheck = validatePlayerSecret(payload.playerSecret);
+    if (!playerSecretCheck.ok) return playerSecretCheck;
 
-    const pseudo = sanitizePseudo(payload?.pseudo ?? '');
+    const pseudo = sanitizePseudo(
+      typeof payload.pseudo === 'string' ? stripControlChars(payload.pseudo) : ''
+    );
     if (pseudo.length < PSEUDO_MIN_LENGTH || pseudo.length > PSEUDO_MAX_LENGTH) {
       return fail(
         'INVALID_PAYLOAD',
@@ -1050,7 +1227,7 @@ export class RoomManager {
       );
     }
 
-    const color = (payload?.color ?? '').trim();
+    const color = typeof payload.color === 'string' ? payload.color.trim() : '';
     if (!isValidHexColor(color)) {
       return fail('INVALID_PAYLOAD', 'Couleur invalide.');
     }
@@ -1083,7 +1260,7 @@ export class RoomManager {
           player.color = color.toUpperCase();
           player.lastSeenAt = now;
           room.lastActivityAt = now;
-          room.events.push({
+          appendRoomEvent(room, {
             id: generateEventId(),
             round: room.currentRound,
             type: 'player_updated',
@@ -1126,12 +1303,22 @@ export class RoomManager {
       })
     | AckError
   > {
-    const code = normalizeRoomCode(payload?.code ?? '');
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile invalide.');
+    }
+    const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
     if (code.length !== ROOM_CODE_LENGTH) {
       return fail('INVALID_PAYLOAD', 'Code de salle invalide.');
     }
+    const playerIdCheck = validatePlayerId(payload.playerId);
+    if (!playerIdCheck.ok) return playerIdCheck;
+    const playerSecretCheck = validatePlayerSecret(payload.playerSecret);
+    if (!playerSecretCheck.ok) return playerSecretCheck;
     if (!Number.isInteger(payload.cellIndex) || payload.cellIndex < 0) {
       return fail('INVALID_PAYLOAD', 'Index de case invalide.');
+    }
+    if (!Number.isInteger(payload.round) || payload.round < 1) {
+      return fail('INVALID_PAYLOAD', 'Numéro de manche invalide.');
     }
 
     return this.withRoomLock(code, async () => {
@@ -1263,7 +1450,7 @@ export class RoomManager {
           cellIndex: payload.cellIndex,
           at: now,
         };
-        room.events.push(event);
+        appendRoomEvent(room, event);
         room.lastActivityAt = now;
         player.lastSeenAt = now;
 
@@ -1306,12 +1493,18 @@ export class RoomManager {
       })
     | AckError
   > {
-    const code = normalizeRoomCode(payload?.code ?? '');
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile invalide.');
+    }
+    const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
     if (code.length !== ROOM_CODE_LENGTH) {
       return fail('INVALID_PAYLOAD', 'Code de salle invalide.');
     }
     if (!Number.isInteger(payload.cellIndex) || payload.cellIndex < 0) {
       return fail('INVALID_PAYLOAD', 'Index de case invalide.');
+    }
+    if (!Number.isInteger(payload.round) || payload.round < 1) {
+      return fail('INVALID_PAYLOAD', 'Numéro de manche invalide.');
     }
 
     return this.withRoomLock(code, async () => {
@@ -1402,7 +1595,7 @@ export class RoomManager {
           cellIndex: payload.cellIndex,
           at: now,
         };
-        room.events.push(event);
+        appendRoomEvent(room, event);
         room.lastActivityAt = now;
         if (caller) {
           caller.lastSeenAt = now;
@@ -1438,10 +1631,17 @@ export class RoomManager {
     if (!this.store.isConfigured()) {
       return fail('STORAGE_NOT_CONFIGURED', 'Stockage Google Drive non configuré.');
     }
-    const code = normalizeRoomCode(payload?.code ?? '');
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile invalide.');
+    }
+    const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
     if (code.length !== ROOM_CODE_LENGTH) {
       return fail('INVALID_PAYLOAD', 'Code de salle invalide.');
     }
+    const playerIdCheck = validatePlayerId(payload.playerId);
+    if (!playerIdCheck.ok) return playerIdCheck;
+    const playerSecretCheck = validatePlayerSecret(payload.playerSecret);
+    if (!playerSecretCheck.ok) return playerSecretCheck;
 
     return this.withRoomLock(code, async () => {
       try {
@@ -1473,7 +1673,10 @@ export class RoomManager {
   // -------------------------------------------------------------------------
 
   async updateRoomMeta(payload: AdminUpdateMetaPayload): Promise<AdminUpdateMetaAck> {
-    const code = normalizeRoomCode(payload?.code ?? '');
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile invalide.');
+    }
+    const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
     if (code.length !== ROOM_CODE_LENGTH) {
       return fail('INVALID_PAYLOAD', 'Code de salle invalide.');
     }
@@ -1484,7 +1687,8 @@ export class RoomManager {
         if (authErr) return authErr;
 
         if (payload.title !== undefined) {
-          const cleanTitle = typeof payload.title === 'string' ? payload.title.trim() : '';
+          const cleanTitle =
+            typeof payload.title === 'string' ? stripControlChars(payload.title).trim() : '';
           if (cleanTitle.length < 1 || cleanTitle.length > TITLE_MAX_LENGTH) {
             return fail(
               'INVALID_PAYLOAD',
@@ -1495,10 +1699,9 @@ export class RoomManager {
         }
 
         if (payload.description !== undefined) {
-          room.description =
-            typeof payload.description === 'string'
-              ? payload.description.trim().slice(0, DESCRIPTION_MAX_LENGTH)
-              : '';
+          const descCheck = validateDescription(payload.description);
+          if (!descCheck.ok) return descCheck;
+          room.description = descCheck.value;
         }
 
         if (payload.maxPlayers !== undefined) {
@@ -1510,12 +1713,12 @@ export class RoomManager {
         if (payload.password !== undefined) {
           const check = validatePasswordInput(payload.password);
           if (!check.ok) return check;
-          room.passwordHash = check.value ? hashToken(check.value) : null;
+          room.passwordHash = check.value ? hashPassword(check.value) : null;
         }
 
         const now = nowIso();
         room.lastActivityAt = now;
-        room.events.push({
+        appendRoomEvent(room, {
           id: generateEventId(),
           round: room.currentRound,
           type: 'room_updated',
@@ -1545,12 +1748,15 @@ export class RoomManager {
       })
     | AckError
   > {
-    const code = normalizeRoomCode(payload?.code ?? '');
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile invalide.');
+    }
+    const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
     if (code.length !== ROOM_CODE_LENGTH) {
       return fail('INVALID_PAYLOAD', 'Code de salle invalide.');
     }
 
-    const nextText = typeof payload.text === 'string' ? payload.text.trim() : '';
+    const nextText = typeof payload.text === 'string' ? stripControlChars(payload.text).trim() : '';
     if (nextText.length < 1 || nextText.length > CELL_TEXT_MAX_LENGTH) {
       return fail(
         'INVALID_PAYLOAD',
@@ -1558,7 +1764,9 @@ export class RoomManager {
       );
     }
     const nextEmoji =
-      typeof payload.emoji === 'string' ? payload.emoji.trim().slice(0, CELL_EMOJI_MAX_LENGTH) : '';
+      typeof payload.emoji === 'string'
+        ? stripControlChars(payload.emoji).trim().slice(0, CELL_EMOJI_MAX_LENGTH)
+        : '';
 
     return this.withRoomLock(code, async () => {
       const outcome = await this.mutateRoomWithRetry<{
@@ -1612,7 +1820,7 @@ export class RoomManager {
           cellIndex: payload.cellIndex,
           at: now,
         };
-        room.events.push(event);
+        appendRoomEvent(room, event);
         room.lastActivityAt = now;
 
         return {
@@ -1642,7 +1850,10 @@ export class RoomManager {
   }
 
   async updateGrid(payload: AdminUpdateGridPayload): Promise<AdminUpdateGridAck> {
-    const code = normalizeRoomCode(payload?.code ?? '');
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile invalide.');
+    }
+    const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
     if (code.length !== ROOM_CODE_LENGTH) {
       return fail('INVALID_PAYLOAD', 'Code de salle invalide.');
     }
@@ -1661,7 +1872,8 @@ export class RoomManager {
         if (authErr) return authErr;
 
         if (payload.title !== undefined) {
-          const cleanTitle = typeof payload.title === 'string' ? payload.title.trim() : '';
+          const cleanTitle =
+            typeof payload.title === 'string' ? stripControlChars(payload.title).trim() : '';
           if (cleanTitle.length < 1 || cleanTitle.length > TITLE_MAX_LENGTH) {
             return fail(
               'INVALID_PAYLOAD',
@@ -1671,13 +1883,14 @@ export class RoomManager {
           room.title = cleanTitle;
         }
         if (payload.description !== undefined) {
-          room.description =
-            typeof payload.description === 'string'
-              ? payload.description.trim().slice(0, DESCRIPTION_MAX_LENGTH)
-              : '';
+          const descCheck = validateDescription(payload.description);
+          if (!descCheck.ok) return descCheck;
+          room.description = descCheck.value;
         }
         if (payload.pool !== undefined) {
-          room.pool = validatePoolList(payload.pool);
+          const poolCheck = validatePoolList(payload.pool);
+          if (!poolCheck.ok) return poolCheck;
+          room.pool = poolCheck.pool;
         }
 
         const sizeChanged = nextSize !== room.size;
@@ -1707,7 +1920,7 @@ export class RoomManager {
               elapsedMs: 0,
             };
           }
-          room.events.push({
+          appendRoomEvent(room, {
             id: generateEventId(),
             round: room.currentRound,
             type: 'round_started',
@@ -1753,7 +1966,7 @@ export class RoomManager {
               claims: keepClaims ? oldCell.claims : [],
             };
           });
-          room.events.push({
+          appendRoomEvent(room, {
             id: generateEventId(),
             round: room.currentRound,
             type: 'room_updated',
@@ -1777,7 +1990,10 @@ export class RoomManager {
   }
 
   async shuffleGrid(payload: AdminShufflePayload): Promise<AdminShuffleAck> {
-    const code = normalizeRoomCode(payload?.code ?? '');
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile invalide.');
+    }
+    const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
     if (code.length !== ROOM_CODE_LENGTH) {
       return fail('INVALID_PAYLOAD', 'Code de salle invalide.');
     }
@@ -1788,7 +2004,9 @@ export class RoomManager {
         if (authErr) return authErr;
 
         if (payload.pool !== undefined) {
-          room.pool = validatePoolList(payload.pool);
+          const poolCheck = validatePoolList(payload.pool);
+          if (!poolCheck.ok) return poolCheck;
+          room.pool = poolCheck.pool;
         }
 
         const currentRoundObj = room.rounds.find((r) => r.round === room.currentRound);
@@ -1843,7 +2061,7 @@ export class RoomManager {
           };
         }
         room.lastActivityAt = now;
-        room.events.push({
+        appendRoomEvent(room, {
           id: generateEventId(),
           round: room.currentRound,
           type: 'round_started',
@@ -1867,7 +2085,10 @@ export class RoomManager {
     if (!this.store.isConfigured()) {
       return fail('STORAGE_NOT_CONFIGURED', 'Stockage Google Drive non configuré.');
     }
-    const sourceCode = normalizeRoomCode(payload?.code ?? '');
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile invalide.');
+    }
+    const sourceCode = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
     if (sourceCode.length !== ROOM_CODE_LENGTH) {
       return fail('INVALID_PAYLOAD', 'Code de salle invalide.');
     }
@@ -1889,8 +2110,8 @@ export class RoomManager {
         }
 
         const customTitle =
-          typeof payload.title === 'string' && payload.title.trim().length > 0
-            ? payload.title.trim().slice(0, TITLE_MAX_LENGTH)
+          typeof payload.title === 'string' && stripControlChars(payload.title).trim().length > 0
+            ? stripControlChars(payload.title).trim().slice(0, TITLE_MAX_LENGTH)
             : `${cached.data.title} (copie)`.slice(0, TITLE_MAX_LENGTH);
 
         return {
@@ -1917,12 +2138,19 @@ export class RoomManager {
   async renamePlayer(
     payload: AdminRenamePlayerPayload
   ): Promise<(AdminRenamePlayerAck & { lastActivityAt?: string }) | AckError> {
-    const code = normalizeRoomCode(payload?.code ?? '');
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile invalide.');
+    }
+    const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
     if (code.length !== ROOM_CODE_LENGTH) {
       return fail('INVALID_PAYLOAD', 'Code de salle invalide.');
     }
+    const targetIdCheck = validatePlayerId(payload.targetPlayerId);
+    if (!targetIdCheck.ok) return targetIdCheck;
 
-    const pseudo = sanitizePseudo(payload?.pseudo ?? '');
+    const pseudo = sanitizePseudo(
+      typeof payload.pseudo === 'string' ? stripControlChars(payload.pseudo) : ''
+    );
     if (pseudo.length < PSEUDO_MIN_LENGTH || pseudo.length > PSEUDO_MAX_LENGTH) {
       return fail(
         'INVALID_PAYLOAD',
@@ -1953,7 +2181,7 @@ export class RoomManager {
           const now = nowIso();
           target.pseudo = pseudo;
           room.lastActivityAt = now;
-          room.events.push({
+          appendRoomEvent(room, {
             id: generateEventId(),
             round: room.currentRound,
             type: 'player_renamed',
@@ -1988,10 +2216,15 @@ export class RoomManager {
   async kickPlayer(
     payload: AdminKickPlayerPayload
   ): Promise<(AdminKickPlayerAck & { kickedSocketIds: string[] }) | AckError> {
-    const code = normalizeRoomCode(payload?.code ?? '');
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile invalide.');
+    }
+    const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
     if (code.length !== ROOM_CODE_LENGTH) {
       return fail('INVALID_PAYLOAD', 'Code de salle invalide.');
     }
+    const targetIdCheck = validatePlayerId(payload.targetPlayerId);
+    if (!targetIdCheck.ok) return targetIdCheck;
 
     return this.withRoomLock(code, async () => {
       const outcome = await this.mutateRoomWithRetry<{ kickedPlayerId: string }>(code, (room) => {
@@ -2015,7 +2248,7 @@ export class RoomManager {
 
         const now = nowIso();
         room.lastActivityAt = now;
-        room.events.push({
+        appendRoomEvent(room, {
           id: generateEventId(),
           round: room.currentRound,
           type: 'player_kicked',
@@ -2050,7 +2283,10 @@ export class RoomManager {
   // -------------------------------------------------------------------------
 
   async updateRules(payload: AdminUpdateRulesPayload): Promise<AdminUpdateRulesAck> {
-    const code = normalizeRoomCode(payload?.code ?? '');
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile invalide.');
+    }
+    const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
     if (code.length !== ROOM_CODE_LENGTH) {
       return fail('INVALID_PAYLOAD', 'Code de salle invalide.');
     }
@@ -2162,7 +2398,7 @@ export class RoomManager {
 
         const now = nowIso();
         room.lastActivityAt = now;
-        room.events.push({
+        appendRoomEvent(room, {
           id: generateEventId(),
           round: room.currentRound,
           type: 'rules_updated',
@@ -2192,10 +2428,15 @@ export class RoomManager {
       })
     | AckError
   > {
-    const code = normalizeRoomCode(payload?.code ?? '');
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile invalide.');
+    }
+    const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
     if (code.length !== ROOM_CODE_LENGTH) {
       return fail('INVALID_PAYLOAD', 'Code de salle invalide.');
     }
+    const targetIdCheck = validatePlayerId(payload.targetPlayerId);
+    if (!targetIdCheck.ok) return targetIdCheck;
     if (payload.decision !== 'approve' && payload.decision !== 'reject') {
       return fail('INVALID_PAYLOAD', 'Décision invalide (approve ou reject attendu).');
     }
@@ -2249,7 +2490,7 @@ export class RoomManager {
           cellIndex: payload.cellIndex,
           at: now,
         };
-        room.events.push(event);
+        appendRoomEvent(room, event);
         room.lastActivityAt = now;
 
         return {
@@ -2278,7 +2519,10 @@ export class RoomManager {
   }
 
   async updateStatus(payload: AdminUpdateStatusPayload): Promise<AdminUpdateStatusAck> {
-    const code = normalizeRoomCode(payload?.code ?? '');
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile invalide.');
+    }
+    const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
     if (code.length !== ROOM_CODE_LENGTH) {
       return fail('INVALID_PAYLOAD', 'Code de salle invalide.');
     }
@@ -2355,7 +2599,7 @@ export class RoomManager {
 
         room.timer = timer;
         room.lastActivityAt = now;
-        room.events.push({
+        appendRoomEvent(room, {
           id: generateEventId(),
           round: room.currentRound,
           type: 'room_status_changed',
@@ -2376,7 +2620,10 @@ export class RoomManager {
   }
 
   async startNewRound(payload: AdminNewRoundPayload): Promise<AdminNewRoundAck> {
-    const code = normalizeRoomCode(payload?.code ?? '');
+    if (!isPlainObject(payload)) {
+      return fail('INVALID_PAYLOAD', 'Charge utile invalide.');
+    }
+    const code = normalizeRoomCode(typeof payload.code === 'string' ? payload.code : '');
     if (code.length !== ROOM_CODE_LENGTH) {
       return fail('INVALID_PAYLOAD', 'Code de salle invalide.');
     }
@@ -2451,7 +2698,7 @@ export class RoomManager {
         };
 
         room.lastActivityAt = now;
-        room.events.push({
+        appendRoomEvent(room, {
           id: generateEventId(),
           round: room.currentRound,
           type: 'round_started',

@@ -19,8 +19,8 @@ import type {
  * Le client l'envoie dans socket.auth.protocolVersion à la connexion.
  * Le serveur refuse tout client dont la version est inférieure à MIN_PROTOCOL_VERSION.
  */
-export const PROTOCOL_VERSION = 4;
-export const MIN_PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 5;
+export const MIN_PROTOCOL_VERSION = 5;
 export const OUTDATED_CLIENT_MESSAGE = "Mettez l'application à jour";
 
 export const ROOM_CODE_LENGTH = 6;
@@ -387,6 +387,22 @@ export type ReactionSendAck = AckResponse<{
   at: string;
 }>;
 
+export interface RoomWatchPayload {
+  code: string;
+}
+
+export type RoomWatchAck = AckResponse<{
+  room: PublicRoomState;
+}>;
+
+export interface RoomLeavePayload {
+  code: string;
+}
+
+export type RoomLeaveAck = AckResponse<{
+  left: boolean;
+}>;
+
 // ---------------------------------------------------------------------------
 // Payloads Serveur -> Client
 // ---------------------------------------------------------------------------
@@ -490,6 +506,9 @@ export interface ClientToServerEvents {
     payload: ReactionSendPayload,
     ack: (res: ReactionSendAck) => void
   ) => void;
+  // Étape 5
+  'room:watch': (payload: RoomWatchPayload, ack: (res: RoomWatchAck) => void) => void;
+  'room:leave': (payload: RoomLeavePayload, ack: (res: RoomLeaveAck) => void) => void;
 }
 
 export interface ServerToClientEvents {

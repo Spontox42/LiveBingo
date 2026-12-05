@@ -4,8 +4,8 @@ Ce document décrit de façon exhaustive les événements temps réel échangés
 
 ## Version du protocole
 
-- Constante partagée (`shared/protocol.ts`) : `PROTOCOL_VERSION = 4`
-- Version minimale acceptée par le serveur : `MIN_PROTOCOL_VERSION = 4`
+- Constante partagée (`shared/protocol.ts`) : `PROTOCOL_VERSION = 5`
+- Version minimale acceptée par le serveur : `MIN_PROTOCOL_VERSION = 5`
 - Transport autorisé : **`transports: ['websocket']` uniquement** (aucun repli HTTP long-polling).
 
 ### Handshake de connexion
@@ -192,6 +192,19 @@ Envoie une réaction emoji éphémère à tous les membres de la salle (**aucune
 - **Effets de bord** : diffuse `reaction:received` à toute la salle.
 - **Erreurs possibles** : `RATE_LIMITED`, `INVALID_PAYLOAD`, `ROOM_NOT_FOUND`, `PLAYER_NOT_FOUND`, `PLAYER_EXCLUDED`, `UNAUTHORIZED_PLAYER`
 
+### 10. `room:watch` *(Étape 5 — Mode TV lecture seule)*
+Abonne un écran TV (`/r/{code}/tv`) aux mises à jour temps réel d'une salle (`room:state`, `cell:updated`, `player:updated`, `room:presence`, `reaction:received`) **sans jamais s'inscrire ni être compté comme joueur**, et **sans aucune écriture Google Drive**.
+
+- **Charge utile** : `{ code: string }`
+- **Réponse (succès)** : `{ ok: true, room: PublicRoomState }`
+- **Erreurs possibles** : `STORAGE_NOT_CONFIGURED`, `INVALID_PAYLOAD`, `ROOM_NOT_FOUND`, `STORAGE_ERROR`
+
+### 11. `room:leave` *(Étape 5)*
+Quitte explicitement le canal temps réel `room:{code}` (utilisé lors de « Quitter la salle et effacer mes données » ou en quittant le mode TV). Si le socket appartenait à un joueur connecté, met immédiatement à jour sa présence hors ligne et diffuse `room:presence` (aucune écriture Drive).
+
+- **Charge utile** : `{ code: string }`
+- **Réponse (succès)** : `{ ok: true, left: true }`
+
 ---
 
 ## Événements Admin Client -> Serveur (Étapes 2 & 3)
@@ -368,3 +381,26 @@ Envoyé directement aux sockets d'un joueur exclu par l'administrateur.
   removedClaims: boolean;
 }
 ```
+
+---
+
+## Sécurité, quotas et durcissement *(Étape 6)*
+
+- **Validation stricte côté serveur** : tous les événements Socket.IO valident le type de la charge utile (objet simple), les longueurs (titre, description, cases, réserve `pool`, identifiants, pseudos), les formats (`#RRGGBB`, codes 6 caractères, entiers bornés) et les droits (`adminKey` / `playerSecret`). L'historique `events` d'une salle est plafonné à 1 000 entrées pour éviter la croissance non bornée des fichiers Drive. Les mots de passe de salle sont hachés avec `scrypt` et vérifiés en temps constant.
+- **Échappement des requêtes Google Drive (`q`)** : les valeurs insérées dans les filtres `files.list` sont validées par format strict (`code`, `folderId`, date ISO) et échappées (`\`, `'`, suppression des caractères de contrôle) pour empêcher toute injection de filtre.
+- **Portée minimale et isolation client** :
+  - Portée OAuth Google Drive strictement limitée à `https://www.googleapis.com/auth/drive.file`.
+  - `/api/health` n'expose jamais d'identifiant de dossier (`folderId`), d'adresse e-mail propriétaire ni de jeton OAuth2.
+  - Les joueurs n'accèdent jamais directement à Google Drive (ni sur le web ni dans l'application Android).
+- **Contrôle d'origine (`ALLOWED_ORIGINS`)** : appliqué sur le handshake WebSocket Socket.IO et sur les routes `POST /api/*`. Refuse toute origine inconnue ; accepte par défaut l'origine propre du serveur, `https://localhost` et `capacitor://localhost` (application Android), ainsi que les origines explicitement configurées dans `ALLOWED_ORIGINS` (ex. GitHub Pages).
+- **Limitation de débit & backoff Google Drive** :
+  - Par connexion Socket.IO (40 événements / 10 s par défaut) -> `RATE_LIMITED`.
+  - Création / duplication de salle (6 / 10 min par IP) -> `RATE_LIMITED`.
+  - Écritures vers l'API Google Drive (plafond glissant par minute + backoff exponentiel avec gigue sur erreurs HTTP 429 / 503).
+- **Économie d'appels Google Drive** :
+  - Cache mémoire borné des salles actives (250 salles max avec éviction des salles inactives).
+  - Recherche paginée par `files.list` sur `appProperties` avant lecture du JSON.
+  - Aucune écriture Drive pour les réactions éphémères (`reaction:send`), le mode TV (`room:watch`) ou les battements `presence:ping`.
+- **Suppression des salles inactives > 30 jours** : déclenchée de manière non bloquante à la création d'une salle, limitée à **au plus une fois par heure**. Recherche paginée par `appProperties` et `modifiedTime < now - 30j` dans `GOOGLE_DRIVE_FOLDER_ID`, puis mise à la corbeille (`trashed: true`) par défaut ou suppression définitive si `DRIVE_DELETE_PERMANENTLY=true`.
+- **Page « Confidentialité et règles »** : accessible sur `/confidentialite` depuis la barre de navigation/pied de page d'accueil et depuis les Réglages de chaque salle (web et application Android).
+

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import QRCode from 'qrcode';
-import { Check, Copy, KeyRound, Share2, X } from 'lucide-react';
+import { Check, Copy, KeyRound, Share2, Tv, X } from 'lucide-react';
 import { buildAdminRoomUrl, buildPlayerShareUrl } from '../lib/urls.ts';
 import { platform } from '../platform/index.ts';
 
@@ -205,6 +206,15 @@ export function ShareModal({
               Partager
             </button>
           </div>
+
+          <Link
+            to={`/r/${code}/tv`}
+            onClick={onClose}
+            className="w-full min-h-[44px] px-3 rounded-xl border border-slate-200 bg-slate-50 text-sm font-semibold text-slate-800 hover:bg-slate-100 inline-flex items-center justify-center gap-2 whitespace-nowrap"
+          >
+            <Tv className="w-4 h-4 text-[#1D4ED8]" />
+            Afficher sur grand écran (Mode TV)
+          </Link>
         </div>
 
         {/* Section séparée : lien admin privé uniquement pour le créateur */}

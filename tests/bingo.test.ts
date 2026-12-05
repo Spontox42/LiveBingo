@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import type { AddressInfo } from 'node:net';
+import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { io as createClient, type Socket } from 'socket.io-client';
 import {
@@ -25,9 +27,22 @@ import {
   type RoomSettings,
 } from '../shared/types.ts';
 import { buildHistoryCsv } from '../src/lib/exportUtils.ts';
+import {
+  DEFAULT_DEVICE_PREFERENCES,
+  getPlayerInitials,
+  getTextSizeMultiplier,
+} from '../src/lib/preferences.ts';
 import { createBingoServer, type BingoServerInstance } from '../server/createApp.ts';
-import { DriveRoomStore } from '../server/storage/drive.ts';
+import { executeWithBackoff, isRetryableDriveError } from '../server/rateLimiter.ts';
+import {
+  buildFindRoomByAppPropertiesQuery,
+  buildFindRoomByNameQuery,
+  buildInactiveRoomsQuery,
+  DriveRoomStore,
+  escapeDriveQueryLiteral,
+} from '../server/storage/drive.ts';
 import { MemoryRoomStore } from '../server/storage/memory.ts';
+import { GOOGLE_DRIVE_SCOPES } from '../src/auth/googleDriveAuth.ts';
 
 type TestSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 
@@ -1302,6 +1317,472 @@ describe('Bingo Live — Étape 4 : Vie de la partie, statistiques & exports', (
     } finally {
       sockA.disconnect();
       sockB.disconnect();
+      await server.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Étape 5 : Mode TV lecture seule (room:watch), room:leave, préférences
+// par appareil et assets PWA / Android (icon-only 1024x1024, splash 2732x2732)
+// ---------------------------------------------------------------------------
+
+function readPngDimensions(relativePath: string): { width: number; height: number } {
+  const fullPath = path.resolve(process.cwd(), relativePath);
+  const buf = fs.readFileSync(fullPath);
+  // Signature PNG : 89 50 4E 47 0D 0A 1A 0A, puis IHDR width (octets 16..19) & height (20..23)
+  expect(buf.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))).toBe(true);
+  return {
+    width: buf.readUInt32BE(16),
+    height: buf.readUInt32BE(20),
+  };
+}
+
+describe('Bingo Live — Étape 5 : Mode TV, room:leave, préférences & assets PWA/Android', () => {
+  it('fournit les préférences par défaut (thème auto, sons/vibrations/notifications séparés), les initiales daltonien et les icônes/splash aux dimensions attendues', () => {
+    expect(DEFAULT_DEVICE_PREFERENCES.theme).toBe('auto');
+    expect(DEFAULT_DEVICE_PREFERENCES.soundEnabled).toBe(true);
+    expect(DEFAULT_DEVICE_PREFERENCES.vibrationEnabled).toBe(true);
+    expect(DEFAULT_DEVICE_PREFERENCES.notificationsEnabled).toBe(true);
+    expect(DEFAULT_DEVICE_PREFERENCES.colorblindMode).toBe(false);
+    expect(DEFAULT_DEVICE_PREFERENCES.showCellPseudo).toBe(true);
+    expect(DEFAULT_DEVICE_PREFERENCES.showCellTime).toBe(true);
+    expect(DEFAULT_DEVICE_PREFERENCES.keepAwake).toBe(false);
+
+    expect(getPlayerInitials('Alice Martin')).toBe('AM');
+    expect(getPlayerInitials('Jean-Luc')).toBe('JL');
+    expect(getPlayerInitials('Chloé')).toBe('CH');
+    expect(getPlayerInitials('  ')).toBe('??');
+
+    expect(getTextSizeMultiplier('sm')).toBeLessThan(getTextSizeMultiplier('md'));
+    expect(getTextSizeMultiplier('lg')).toBeGreaterThan(getTextSizeMultiplier('md'));
+
+    // Vérification exacte des assets Android & PWA générés
+    expect(readPngDimensions('assets/icon-only.png')).toEqual({ width: 1024, height: 1024 });
+    expect(readPngDimensions('assets/splash.png')).toEqual({ width: 2732, height: 2732 });
+    expect(readPngDimensions('public/pwa-192x192.png')).toEqual({ width: 192, height: 192 });
+    expect(readPngDimensions('public/pwa-512x512.png')).toEqual({ width: 512, height: 512 });
+    expect(readPngDimensions('public/pwa-maskable-512x512.png')).toEqual({
+      width: 512,
+      height: 512,
+    });
+    expect(readPngDimensions('public/apple-touch-icon.png')).toEqual({ width: 180, height: 180 });
+  });
+
+  it('mode TV (room:watch) : lecture seule, reçoit les événements en direct, 0 écriture Drive, non compté comme joueur, et room:leave met hors ligne', async () => {
+    const store = new MemoryRoomStore();
+    const server = createBingoServer({
+      store,
+      allowedOrigins: 'https://bingo-step5.example.com',
+      presenceFlushIntervalMs: 180_000,
+      allowMissingOrigin: false,
+    });
+
+    await new Promise<void>((resolve) => {
+      server.httpServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = server.httpServer.address() as AddressInfo;
+    const url = `http://127.0.0.1:${addr.port}`;
+
+    const playerSock = await connectSocket(url, { origin: url });
+    const tvSock = await connectSocket(url, { origin: 'https://bingo-step5.example.com' });
+
+    try {
+      const created = await playerSock.emitWithAck('room:create', {
+        title: 'Soirée TV',
+        size: 3,
+        cells: makeCells(9, 'TV'),
+      });
+      expect(created.ok).toBe(true);
+      if (!created.ok) return;
+
+      const joined = await playerSock.emitWithAck('room:join', {
+        code: created.code,
+        playerId: 's5-player-uuid-0001',
+        playerSecret: 's5-player-secret-very-long-0001',
+        pseudo: 'Claire',
+        color: '#2563EB',
+        adminKey: created.adminKey,
+      });
+      expect(joined.ok).toBe(true);
+
+      // L'écran TV s'abonne en lecture seule : 0 écriture store, joueurs inchangés
+      const writesBeforeWatch = store.writeCount;
+      const watched = await tvSock.emitWithAck('room:watch', { code: created.code });
+      expect(watched.ok).toBe(true);
+      if (!watched.ok) return;
+      expect(watched.room.code).toBe(created.code);
+      expect(watched.room.players).toHaveLength(1);
+      expect(store.writeCount).toBe(writesBeforeWatch);
+
+      // L'écran TV reçoit en direct les validations (cell:updated) et réactions (reaction:received)
+      const tvCellPromise = new Promise<{ cellIndex: number }>((resolve) => {
+        tvSock.once('cell:updated', (payload) => resolve({ cellIndex: payload.cellIndex }));
+      });
+      const claimAck = await playerSock.emitWithAck('cell:claim', {
+        code: created.code,
+        playerId: 's5-player-uuid-0001',
+        playerSecret: 's5-player-secret-very-long-0001',
+        round: 1,
+        cellIndex: 0,
+      });
+      expect(claimAck.ok).toBe(true);
+      const tvCellUpdate = await tvCellPromise;
+      expect(tvCellUpdate.cellIndex).toBe(0);
+
+      const tvReactionPromise = new Promise<ReactionReceivedEvent>((resolve) => {
+        tvSock.once('reaction:received', (payload) => resolve(payload));
+      });
+      const reactAck = await playerSock.emitWithAck('reaction:send', {
+        code: created.code,
+        playerId: 's5-player-uuid-0001',
+        playerSecret: 's5-player-secret-very-long-0001',
+        emoji: '🎉',
+      });
+      expect(reactAck.ok).toBe(true);
+      const tvReaction = await tvReactionPromise;
+      expect(tvReaction.emoji).toBe('🎉');
+
+      // Vérifie que la TV n'a toujours pas été ajoutée comme joueur
+      const storedAfterTv = await store.getRoom(created.code);
+      expect(storedAfterTv?.data.players).toHaveLength(1);
+
+      // Quand le joueur quitte la salle via room:leave, la TV reçoit room:presence sans ce joueur en ligne
+      const presenceAfterLeavePromise = new Promise<RoomPresenceEvent>((resolve) => {
+        tvSock.once('room:presence', (payload) => resolve(payload));
+      });
+      const leaveAck = await playerSock.emitWithAck('room:leave', { code: created.code });
+      expect(leaveAck.ok).toBe(true);
+      const presenceAfterLeave = await presenceAfterLeavePromise;
+      expect(presenceAfterLeave.onlinePlayerIds).not.toContain('s5-player-uuid-0001');
+    } finally {
+      playerSock.disconnect();
+      tvSock.disconnect();
+      await server.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Étape 6 : Durcissement (échappement Drive q, backoff 429/503, ALLOWED_ORIGINS
+// dont https://localhost et GitHub Pages, scope drive.file, rate limits,
+// validation stricte, scrypt et suppression des salles inactives > 30 jours)
+// ---------------------------------------------------------------------------
+
+describe('Bingo Live — Étape 6 : Durcissement & sécurité', () => {
+  it('échappe strictement les requêtes Google Drive (q) et rejette toute injection de filtre', () => {
+    expect(escapeDriveQueryLiteral("abc'def\\ghi\n\r\0")).toBe("abc\\'def\\\\ghi");
+
+    const qByProp = buildFindRoomByAppPropertiesQuery('1Folder_Id-Valid', 'A7K9P2');
+    expect(qByProp).toContain("appProperties has { key='roomCode' and value='A7K9P2' }");
+    expect(qByProp).toContain("'1Folder_Id-Valid' in parents");
+    expect(qByProp).toContain('trashed = false');
+
+    const qByName = buildFindRoomByNameQuery('1Folder_Id-Valid', 'A7K9P2');
+    expect(qByName).toContain("name = 'room-A7K9P2.json'");
+
+    const qInactive = buildInactiveRoomsQuery('1Folder_Id-Valid', '2026-01-01T00:00:00.000Z');
+    expect(qInactive).toContain("modifiedTime < '2026-01-01T00:00:00.000Z'");
+    expect(qInactive).toContain("'1Folder_Id-Valid' in parents");
+    expect(qInactive).toContain('trashed = false');
+
+    // Tentatives d'injection rejetées
+    expect(() => buildFindRoomByAppPropertiesQuery('1Folder_Id-Valid', "A7' or true or '1")).toThrow();
+    expect(() => buildFindRoomByNameQuery("123' or '1'='1", 'A7K9P2')).toThrow();
+    expect(() => buildInactiveRoomsQuery("bad'folder", '2026-01-01T00:00:00.000Z')).toThrow();
+    expect(() => buildInactiveRoomsQuery('1Folder_Id-Valid', "2026-01-01' or true")).toThrow();
+  });
+
+  it('applique un backoff exponentiel sur erreurs Google Drive 429 et 503, et échoue immédiatement sur 400/404', async () => {
+    expect(isRetryableDriveError({ code: 429 })).toBe(true);
+    expect(isRetryableDriveError({ response: { status: 503 } })).toBe(true);
+    expect(isRetryableDriveError({ code: 400 })).toBe(false);
+    expect(isRetryableDriveError({ code: 404 })).toBe(false);
+
+    let attempts = 0;
+    const result = await executeWithBackoff(
+      async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw Object.assign(new Error('Too Many Requests'), { code: 429 });
+        }
+        if (attempts === 2) {
+          throw Object.assign(new Error('Service Unavailable'), { response: { status: 503 } });
+        }
+        return 'ok-after-retry';
+      },
+      { maxRetries: 3, baseDelayMs: 5, maxDelayMs: 25 }
+    );
+    expect(result).toBe('ok-after-retry');
+    expect(attempts).toBe(3);
+
+    let nonRetryAttempts = 0;
+    await expect(
+      executeWithBackoff(
+        async () => {
+          nonRetryAttempts += 1;
+          throw Object.assign(new Error('Bad Request'), { code: 400 });
+        },
+        { maxRetries: 3, baseDelayMs: 5, maxDelayMs: 25 }
+      )
+    ).rejects.toThrow('Bad Request');
+    expect(nonRetryAttempts).toBe(1);
+  });
+
+  it('limite la portée OAuth Drive à drive.file uniquement et n’expose ni folderId ni ownerEmail sur /api/health', async () => {
+    expect(GOOGLE_DRIVE_SCOPES).toEqual(['https://www.googleapis.com/auth/drive.file']);
+
+    const store = new MemoryRoomStore();
+    const server = createBingoServer({
+      store,
+      allowedOrigins: 'https://mon-user.github.io',
+      allowMissingOrigin: false,
+    });
+    await new Promise<void>((resolve) => {
+      server.httpServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = server.httpServer.address() as AddressInfo;
+    const url = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const healthRes = await fetch(`${url}/api/health`);
+      expect(healthRes.status).toBe(200);
+      const body = (await healthRes.json()) as Record<string, unknown>;
+      expect(body.ok).toBe(true);
+      expect(body.protocolVersion).toBe(PROTOCOL_VERSION);
+      const storage = body.storage as Record<string, unknown>;
+      expect(storage.configured).toBe(true);
+      expect(storage.folderId).toBeUndefined();
+      expect(storage.ownerEmail).toBeUndefined();
+      expect(JSON.stringify(body)).not.toContain('refresh_token');
+      expect(JSON.stringify(body)).not.toContain('client_secret');
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('vérifie ALLOWED_ORIGINS : refuse une origine inconnue, accepte https://localhost (Android) et GitHub Pages', async () => {
+    const store = new MemoryRoomStore();
+    const server = createBingoServer({
+      store,
+      allowedOrigins: 'https://mon-user.github.io',
+      allowMissingOrigin: false,
+    });
+    await new Promise<void>((resolve) => {
+      server.httpServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = server.httpServer.address() as AddressInfo;
+    const url = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      // 1. Origine inconnue refusée (WebSocket et POST /api/*)
+      await expect(connectSocket(url, { origin: 'https://intrus.example.com' })).rejects.toThrow();
+
+      const badPost = await fetch(`${url}/api/owner/drive/test`, {
+        method: 'POST',
+        headers: { Origin: 'https://intrus.example.com' },
+      });
+      expect(badPost.status).toBe(403);
+
+      // 2. Origine Android (https://localhost) acceptée
+      const androidSock = await connectSocket(url, { origin: 'https://localhost' });
+      expect(androidSock.connected).toBe(true);
+      androidSock.disconnect();
+
+      // 3. Origine GitHub Pages configurée acceptée
+      const ghPagesSock = await connectSocket(url, { origin: 'https://mon-user.github.io' });
+      expect(ghPagesSock.connected).toBe(true);
+      ghPagesSock.disconnect();
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('applique les limites de débit par connexion et par création de salle, valide strictement les entrées et hache les mots de passe avec scrypt', async () => {
+    const store = new MemoryRoomStore();
+    const server = createBingoServer({
+      store,
+      allowedOrigins: 'https://mon-user.github.io',
+      allowMissingOrigin: false,
+      connectionRateLimit: { maxRequests: 6, windowMs: 10_000 },
+      roomCreateRateLimit: { maxRequests: 3, windowMs: 60_000 },
+    });
+    await new Promise<void>((resolve) => {
+      server.httpServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = server.httpServer.address() as AddressInfo;
+    const url = `http://127.0.0.1:${addr.port}`;
+
+    const sock1 = await connectSocket(url, { origin: 'https://localhost' });
+    const sock2 = await connectSocket(url, { origin: 'https://localhost' });
+
+    try {
+      // Validation stricte côté serveur : payload malformé ou description trop longue -> INVALID_PAYLOAD
+      const badCreate = await sock1.emitWithAck('room:create', {
+        title: 'Test',
+        description: 'x'.repeat(500),
+        size: 3,
+        cells: makeCells(9),
+      });
+      expect(badCreate.ok).toBe(false);
+      if (!badCreate.ok) expect(badCreate.code).toBe('INVALID_PAYLOAD');
+
+      // Création avec mot de passe : hash scrypt stocké
+      const c1 = await sock1.emitWithAck('room:create', {
+        title: 'Salle 1',
+        size: 3,
+        cells: makeCells(9),
+        password: 'mon-secret-solide',
+      });
+      expect(c1.ok).toBe(true);
+      if (!c1.ok) return;
+
+      const stored = await store.getRoom(c1.code);
+      expect(stored?.data.passwordHash?.startsWith('scrypt$')).toBe(true);
+
+      // 2e création autorisée
+      const c2 = await sock1.emitWithAck('room:create', {
+        title: 'Salle 2',
+        size: 3,
+        cells: makeCells(9),
+      });
+      expect(c2.ok).toBe(true);
+
+      // 3e création dans la fenêtre -> RATE_LIMITED
+      const c3 = await sock1.emitWithAck('room:create', {
+        title: 'Salle 3',
+        size: 3,
+        cells: makeCells(9),
+      });
+      expect(c3.ok).toBe(false);
+      if (!c3.ok) expect(c3.code).toBe('RATE_LIMITED');
+
+      // Limite par connexion : 7 événements rapides sur sock2 -> RATE_LIMITED
+      let sawRateLimit = false;
+      for (let i = 0; i < 8; i += 1) {
+        const res = await sock2.emitWithAck('room:inspect', { code: c1.code });
+        if (!res.ok && res.code === 'RATE_LIMITED') {
+          sawRateLimit = true;
+          break;
+        }
+      }
+      expect(sawRateLimit).toBe(true);
+    } finally {
+      sock1.disconnect();
+      sock2.disconnect();
+      await server.close();
+    }
+  });
+
+  it('supprime les salles inactives depuis plus de 30 jours à la création d’une salle, limité à au plus une fois par heure', async () => {
+    const store = new MemoryRoomStore();
+    const oldDate = new Date(Date.now() - 35 * 24 * 60 * 60 * 1000).toISOString();
+    const recentDate = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString();
+
+    await store.createRoom({
+      code: 'OLD001',
+      title: 'Ancienne salle',
+      description: '',
+      size: 3,
+      settings: { ...DEFAULT_ROOM_SETTINGS },
+      status: 'active',
+      adminKeyHash: 'sha256$test',
+      passwordHash: null,
+      pool: [],
+      currentRound: 1,
+      createdAt: oldDate,
+      lastActivityAt: oldDate,
+      players: [],
+      rounds: [{ round: 1, cells: makeCells(9).map((c) => ({ ...c, isFreeCenter: false, claims: [] })) }],
+      events: [],
+    });
+
+    await store.createRoom({
+      code: 'NEW001',
+      title: 'Salle récente',
+      description: '',
+      size: 3,
+      settings: { ...DEFAULT_ROOM_SETTINGS },
+      status: 'active',
+      adminKeyHash: 'sha256$test',
+      passwordHash: null,
+      pool: [],
+      currentRound: 1,
+      createdAt: recentDate,
+      lastActivityAt: recentDate,
+      players: [],
+      rounds: [{ round: 1, cells: makeCells(9).map((c) => ({ ...c, isFreeCenter: false, claims: [] })) }],
+      events: [],
+    });
+
+    const server = createBingoServer({
+      store,
+      allowedOrigins: 'https://localhost',
+      allowMissingOrigin: false,
+      cleanupIntervalMs: 60 * 60 * 1000,
+      inactiveMaxAgeMs: 30 * 24 * 60 * 60 * 1000,
+      deletePermanently: false,
+    });
+    await new Promise<void>((resolve) => {
+      server.httpServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = server.httpServer.address() as AddressInfo;
+    const url = `http://127.0.0.1:${addr.port}`;
+    const sock = await connectSocket(url, { origin: 'https://localhost' });
+
+    try {
+      const created1 = await sock.emitWithAck('room:create', {
+        title: 'Déclencheur 1',
+        size: 3,
+        cells: makeCells(9),
+      });
+      expect(created1.ok).toBe(true);
+
+      // Laisse la promesse asynchrone de nettoyage se terminer
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(store.cleanupCallCount).toBe(1);
+      expect(store.trashedRoomCodes).toContain('OLD001');
+      expect(await store.getRoom('OLD001')).toBeNull();
+      expect(await store.getRoom('NEW001')).not.toBeNull();
+
+      // Une 2e création dans l'heure ne doit PAS redéclencher de nettoyage (limite 1 fois/heure)
+      const created2 = await sock.emitWithAck('room:create', {
+        title: 'Déclencheur 2',
+        size: 3,
+        cells: makeCells(9),
+      });
+      expect(created2.ok).toBe(true);
+      await new Promise((r) => setTimeout(r, 40));
+      expect(store.cleanupCallCount).toBe(1);
+
+      // Vérifie également le mode suppression définitive (DRIVE_DELETE_PERMANENTLY=true)
+      await store.createRoom({
+        code: 'OLD002',
+        title: 'Ancienne salle 2',
+        description: '',
+        size: 3,
+        settings: { ...DEFAULT_ROOM_SETTINGS },
+        status: 'active',
+        adminKeyHash: 'sha256$test',
+        passwordHash: null,
+        pool: [],
+        currentRound: 1,
+        createdAt: oldDate,
+        lastActivityAt: oldDate,
+        players: [],
+        rounds: [{ round: 1, cells: makeCells(9).map((c) => ({ ...c, isFreeCenter: false, claims: [] })) }],
+        events: [],
+      });
+      const permRes = await store.cleanupInactiveRooms(
+        new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
+        { permanent: true }
+      );
+      expect(permRes.removedCount).toBe(1);
+      expect(permRes.mode).toBe('permanent');
+      expect(store.permanentlyDeletedRoomCodes).toContain('OLD002');
+    } finally {
+      sock.disconnect();
       await server.close();
     }
   });

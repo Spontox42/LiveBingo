@@ -3,7 +3,11 @@ import type { RoomData } from '../../shared/types.ts';
 import {
   buildAppProperties,
   EtagConflictError,
+  toPublicStorageStatus,
+  type CleanupInactiveOptions,
+  type CleanupInactiveResult,
   type DriveRoundTripResult,
+  type PublicStorageStatus,
   type RoomStore,
   type StorageStatus,
   type StoredRoom,
@@ -14,6 +18,7 @@ interface MemoryEntry {
   etag: string;
   version: number;
   fileId: string;
+  trashed: boolean;
 }
 
 export interface MemoryRoomStoreOptions {
@@ -41,6 +46,9 @@ export class MemoryRoomStore implements RoomStore {
   public writeCount = 0;
   public readCount = 0;
   public conflictCount = 0;
+  public cleanupCallCount = 0;
+  public readonly trashedRoomCodes: string[] = [];
+  public readonly permanentlyDeletedRoomCodes: string[] = [];
 
   constructor(options?: MemoryRoomStoreOptions) {
     this.latencyMs = Math.max(0, options?.latencyMs ?? 0);
@@ -60,6 +68,10 @@ export class MemoryRoomStore implements RoomStore {
     };
   }
 
+  getPublicStatus(): PublicStorageStatus {
+    return toPublicStorageStatus(this.getStatus());
+  }
+
   isConfigured(): boolean {
     return true;
   }
@@ -68,7 +80,7 @@ export class MemoryRoomStore implements RoomStore {
     await delay(this.latencyMs);
     this.readCount += 1;
     const entry = this.rooms.get(code.toUpperCase());
-    if (!entry) return null;
+    if (!entry || entry.trashed) return null;
     const cloned = cloneRoom(entry.data);
     return {
       data: cloned,
@@ -81,7 +93,8 @@ export class MemoryRoomStore implements RoomStore {
   async createRoom(room: RoomData): Promise<StoredRoom> {
     await delay(this.latencyMs);
     const key = room.code.toUpperCase();
-    if (this.rooms.has(key)) {
+    const existing = this.rooms.get(key);
+    if (existing && !existing.trashed) {
       throw new EtagConflictError(key, `La salle ${key} existe déjà`);
     }
     this.writeCount += 1;
@@ -91,6 +104,7 @@ export class MemoryRoomStore implements RoomStore {
       version: 1,
       etag: `"mem-v1-${crypto.randomBytes(4).toString('hex')}"`,
       fileId: `mem-file-${key}`,
+      trashed: false,
     };
     this.rooms.set(key, entry);
     return {
@@ -110,11 +124,10 @@ export class MemoryRoomStore implements RoomStore {
     await delay(this.latencyMs);
     const key = code.toUpperCase();
     const existing = this.rooms.get(key);
-    if (!existing) {
+    if (!existing || existing.trashed) {
       throw new Error(`Salle ${key} introuvable dans MemoryRoomStore`);
     }
 
-    // Injection déterministe d'un conflit ETag 412 (simule une écriture externe concurrente juste avant le If-Match)
     const queue = this.pendingWriteConflicts.get(key);
     if (queue && queue.length > 0) {
       const mutator = queue.shift();
@@ -129,6 +142,7 @@ export class MemoryRoomStore implements RoomStore {
         version: nextVersion,
         etag: `"mem-v${nextVersion}-ext-${crypto.randomBytes(4).toString('hex')}"`,
         fileId: existing.fileId,
+        trashed: false,
       });
       this.conflictCount += 1;
       throw new EtagConflictError(key);
@@ -146,6 +160,7 @@ export class MemoryRoomStore implements RoomStore {
       version: nextVersion,
       etag: `"mem-v${nextVersion}-${crypto.randomBytes(4).toString('hex')}"`,
       fileId: existing.fileId,
+      trashed: false,
     };
     this.rooms.set(key, updated);
     return {
@@ -153,6 +168,40 @@ export class MemoryRoomStore implements RoomStore {
       etag: updated.etag,
       fileId: updated.fileId,
       appProperties: buildAppProperties(updated.data),
+    };
+  }
+
+  async cleanupInactiveRooms(
+    cutoffIso: string,
+    options: CleanupInactiveOptions
+  ): Promise<CleanupInactiveResult> {
+    await delay(this.latencyMs);
+    this.cleanupCallCount += 1;
+    const cutoffMs = Date.parse(cutoffIso);
+    let scanned = 0;
+    const removedRoomCodes: string[] = [];
+
+    for (const [code, entry] of this.rooms.entries()) {
+      if (entry.trashed) continue;
+      scanned += 1;
+      const activityMs = Date.parse(entry.data.lastActivityAt);
+      if (!Number.isFinite(activityMs) || activityMs >= cutoffMs) continue;
+
+      if (options.permanent) {
+        this.rooms.delete(code);
+        this.permanentlyDeletedRoomCodes.push(code);
+      } else {
+        entry.trashed = true;
+        this.trashedRoomCodes.push(code);
+      }
+      removedRoomCodes.push(code);
+    }
+
+    return {
+      scanned,
+      removedCount: removedRoomCodes.length,
+      removedRoomCodes,
+      mode: options.permanent ? 'permanent' : 'trash',
     };
   }
 
@@ -185,6 +234,7 @@ export class MemoryRoomStore implements RoomStore {
       version: nextVersion,
       etag: `"mem-v${nextVersion}-ext-${crypto.randomBytes(4).toString('hex')}"`,
       fileId: existing.fileId,
+      trashed: existing.trashed,
     });
   }
 
