@@ -12,7 +12,6 @@
     font-family: var(--font-sans);
     -webkit-tap-highlight-color: transparent;
     overscroll-behavior-y: none;
-    overflow-x: clip;
   }
 
   html[data-text-size="sm"] {
@@ -27,7 +26,7 @@
     font-size: 18px;
   }
 
-  body {
+  #root {
     overflow-x: clip;
   }
 
