@@ -75,14 +75,14 @@ jobs:
           VITE_TARGET: android
         run: npm run build:client -- --base=/
 
-      - name: Generate launcher icons (if assets/ exists)
-        run: |
-          if [ -d assets ]; then npx --yes @capacitor/assets generate --android --assetPath assets; fi
-
       - name: Create and sync Android project
         run: |
           if [ ! -d android ]; then npx cap add android; fi
           npx cap sync android
+
+      - name: Generate launcher icons (if assets/ exists)
+        run: |
+          if [ -d assets ]; then npx --yes @capacitor/assets generate --android --assetPath assets; fi
 
       - name: Patch manifest and version
         env:

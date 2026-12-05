@@ -22,9 +22,25 @@ function readPackageVersion(): string {
   }
 }
 
+function readCliBaseArg(): string | undefined {
+  const args = process.argv;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg.startsWith('--base=')) {
+      return arg.slice('--base='.length);
+    }
+    if (arg === '--base' && i + 1 < args.length) {
+      return args[i + 1];
+    }
+  }
+  return undefined;
+}
+
 export default defineConfig(() => {
   const isAndroidBuild = process.env.VITE_TARGET === 'android';
-  const base = isAndroidBuild ? '/' : normalizeBase(process.env.VITE_BASE_URL);
+  const base = isAndroidBuild
+    ? '/'
+    : normalizeBase(readCliBaseArg() ?? process.env.VITE_BASE_URL);
   const appVersion = readPackageVersion();
 
   return {
