@@ -1,0 +1,1334 @@
+import type { AddressInfo } from 'node:net';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { io as createClient, type Socket } from 'socket.io-client';
+import {
+  createExportedGridJson,
+  parseExportedGridJson,
+  parseListTextToProposals,
+} from '../shared/gridUtils.ts';
+import {
+  OUTDATED_CLIENT_MESSAGE,
+  PROTOCOL_VERSION,
+  type ClientToServerEvents,
+  type ReactionReceivedEvent,
+  type RoomPresenceEvent,
+  type ServerToClientEvents,
+} from '../shared/protocol.ts';
+import { computeRoundScoring, computeRoundStatistics } from '../shared/scoring.ts';
+import {
+  DEFAULT_ROOM_SETTINGS,
+  DEFAULT_WINNING_PATTERNS,
+  type PublicRoomState,
+  type RoomCell,
+  type RoomEvent,
+  type RoomRound,
+  type RoomSettings,
+} from '../shared/types.ts';
+import { buildHistoryCsv } from '../src/lib/exportUtils.ts';
+import { createBingoServer, type BingoServerInstance } from '../server/createApp.ts';
+import { DriveRoomStore } from '../server/storage/drive.ts';
+import { MemoryRoomStore } from '../server/storage/memory.ts';
+
+type TestSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
+
+function makeCells(count: number, prefix = 'Case') {
+  return Array.from({ length: count }, (_, i) => ({
+    text: `${prefix} ${i + 1}`,
+    emoji: i % 2 === 0 ? '🎯' : '',
+  }));
+}
+
+async function connectSocket(
+  url: string,
+  options?: { protocolVersion?: number; origin?: string }
+): Promise<TestSocket> {
+  const socket: TestSocket = createClient(url, {
+    transports: ['websocket'],
+    reconnection: false,
+    auth:
+      options?.protocolVersion !== undefined
+        ? { protocolVersion: options.protocolVersion }
+        : { protocolVersion: PROTOCOL_VERSION },
+    extraHeaders: options?.origin ? { Origin: options.origin } : undefined,
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      socket.disconnect();
+      reject(new Error('Timeout de connexion Socket.IO'));
+    }, 5000);
+
+    socket.once('connect', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    socket.once('connect_error', (err) => {
+      clearTimeout(timer);
+      socket.disconnect();
+      reject(err);
+    });
+  });
+
+  return socket;
+}
+
+describe('Bingo Live — Utilitaires de grille (Étape 2)', () => {
+  it('importe une liste avec emojis et valide export/import JSON', () => {
+    const proposals = parseListTextToProposals('🎵 Chanson\n\nUn café\n🔥 Danse improvisée');
+    expect(proposals).toEqual([
+      { emoji: '🎵', text: 'Chanson' },
+      { emoji: '', text: 'Un café' },
+      { emoji: '🔥', text: 'Danse improvisée' },
+    ]);
+
+    const exported = createExportedGridJson({
+      title: 'Ma grille 3x3',
+      description: 'Description test',
+      size: 3,
+      freeCenter: true,
+      cells: makeCells(9, 'Item'),
+      pool: makeCells(15, 'Réserve'),
+    });
+
+    const parsed = parseExportedGridJson(JSON.stringify(exported));
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.data.title).toBe('Ma grille 3x3');
+      expect(parsed.data.size).toBe(3);
+      expect(parsed.data.freeCenter).toBe(true);
+      expect(parsed.data.cells).toHaveLength(9);
+      expect(parsed.data.pool).toHaveLength(15);
+    }
+
+    const bad = parseExportedGridJson('{not valid json');
+    expect(bad.ok).toBe(false);
+  });
+});
+
+describe('Bingo Live — Étapes 1 & 2 (Socket.IO + MemoryRoomStore)', () => {
+  let store: MemoryRoomStore;
+  let server: BingoServerInstance;
+  let serverUrl: string;
+  const ALLOWED_TEST_ORIGIN = 'https://bingo-test.example.com';
+
+  beforeAll(async () => {
+    store = new MemoryRoomStore();
+    server = createBingoServer({
+      store,
+      allowedOrigins: ALLOWED_TEST_ORIGIN,
+      presenceFlushIntervalMs: 180_000,
+      allowMissingOrigin: false,
+    });
+
+    await new Promise<void>((resolve) => {
+      server.httpServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = server.httpServer.address() as AddressInfo;
+    serverUrl = `http://127.0.0.1:${addr.port}`;
+  });
+
+  afterAll(async () => {
+    await server.close();
+  });
+
+  it('refuse un client plus ancien avec "Mettez l\'application à jour"', async () => {
+    await expect(
+      connectSocket(serverUrl, {
+        protocolVersion: PROTOCOL_VERSION - 1,
+        origin: ALLOWED_TEST_ORIGIN,
+      })
+    ).rejects.toThrow(OUTDATED_CLIENT_MESSAGE);
+  });
+
+  it('refuse une origine non autorisée et accepte ALLOWED_ORIGINS', async () => {
+    await expect(
+      connectSocket(serverUrl, {
+        protocolVersion: PROTOCOL_VERSION,
+        origin: 'https://evil-origin.example.net',
+      })
+    ).rejects.toThrow();
+
+    const okSocket = await connectSocket(serverUrl, {
+      protocolVersion: PROTOCOL_VERSION,
+      origin: ALLOWED_TEST_ORIGIN,
+    });
+    expect(okSocket.connected).toBe(true);
+    okSocket.disconnect();
+  });
+
+  it('étape 1 : création, concurrence sur une case, annulation, profil dynamique, quota présence et conflit ETag 412', async () => {
+    const socketA = await connectSocket(serverUrl, { origin: serverUrl });
+    const socketB = await connectSocket(serverUrl, { origin: ALLOWED_TEST_ORIGIN });
+
+    try {
+      const created = await socketA.emitWithAck('room:create', {
+        title: 'Soirée Test',
+        size: 5,
+        cells: makeCells(25, 'Défi'),
+      });
+      expect(created.ok).toBe(true);
+      if (!created.ok) return;
+
+      expect(created.code).toHaveLength(6);
+      expect(created.adminKey.length).toBeGreaterThanOrEqual(24);
+      expect(created.room.rounds[0].cells).toHaveLength(25);
+
+      const rawStored = await store.getRoom(created.code);
+      expect(rawStored).not.toBeNull();
+      expect(rawStored!.data.adminKeyHash).not.toBe(created.adminKey);
+      expect(rawStored!.data.adminKeyHash.startsWith('sha256$')).toBe(true);
+
+      const joinA = await socketA.emitWithAck('room:join', {
+        code: created.code,
+        playerId: 'player-a-uuid-1234',
+        playerSecret: 'secret-player-a-very-long-random-value',
+        pseudo: 'Alice',
+        color: '#2563EB',
+        adminKey: created.adminKey,
+      });
+      expect(joinA.ok).toBe(true);
+      if (!joinA.ok) return;
+      expect(joinA.isAdmin).toBe(true);
+
+      const dupJoin = await socketB.emitWithAck('room:join', {
+        code: created.code,
+        playerId: 'player-b-uuid-5678',
+        playerSecret: 'secret-player-b-very-long-random-value',
+        pseudo: 'aLiCe',
+        color: '#DC2626',
+      });
+      expect(dupJoin.ok).toBe(false);
+      if (!dupJoin.ok) {
+        expect(dupJoin.code).toBe('PSEUDO_TAKEN');
+      }
+
+      const joinB = await socketB.emitWithAck('room:join', {
+        code: created.code,
+        playerId: 'player-b-uuid-5678',
+        playerSecret: 'secret-player-b-very-long-random-value',
+        pseudo: 'Bruno',
+        color: '#DC2626',
+      });
+      expect(joinB.ok).toBe(true);
+
+      const [claimResA, claimResB] = await Promise.all([
+        socketA.emitWithAck('cell:claim', {
+          code: created.code,
+          playerId: 'player-a-uuid-1234',
+          playerSecret: 'secret-player-a-very-long-random-value',
+          round: 1,
+          cellIndex: 7,
+        }),
+        socketB.emitWithAck('cell:claim', {
+          code: created.code,
+          playerId: 'player-b-uuid-5678',
+          playerSecret: 'secret-player-b-very-long-random-value',
+          round: 1,
+          cellIndex: 7,
+        }),
+      ]);
+
+      const successes = [claimResA, claimResB].filter((r) => r.ok);
+      const failures = [claimResA, claimResB].filter((r) => !r.ok);
+      expect(successes).toHaveLength(1);
+      expect(failures).toHaveLength(1);
+      const loser = failures[0];
+      if (!loser.ok) {
+        expect(loser.code).toBe('CELL_ALREADY_CLAIMED');
+        expect(loser.error).toMatch(/^Trop tard, (Alice|Bruno) a été plus rapide$/);
+      }
+
+      // Présence éphémère = 0 écriture store
+      const writesBeforePing = store.writeCount;
+      const pingRes = await socketA.emitWithAck('presence:ping', {
+        code: created.code,
+        playerId: 'player-a-uuid-1234',
+      });
+      expect(pingRes.ok).toBe(true);
+      expect(store.writeCount).toBe(writesBeforePing);
+
+      // Conflit ETag (412) simulé
+      store.simulateExternalMutation(created.code, (roomData) => {
+        roomData.rounds[0].cells[12].claims.push({
+          playerId: 'player-b-uuid-5678',
+          at: new Date().toISOString(),
+        });
+      });
+
+      const conflictClaim = await socketA.emitWithAck('cell:claim', {
+        code: created.code,
+        playerId: 'player-a-uuid-1234',
+        playerSecret: 'secret-player-a-very-long-random-value',
+        round: 1,
+        cellIndex: 12,
+      });
+      expect(conflictClaim.ok).toBe(false);
+      if (!conflictClaim.ok) {
+        expect(conflictClaim.code).toBe('CELL_ALREADY_CLAIMED');
+        expect(conflictClaim.error).toBe('Trop tard, Bruno a été plus rapide');
+      }
+
+      // Annulation
+      const ownClaim = await socketA.emitWithAck('cell:claim', {
+        code: created.code,
+        playerId: 'player-a-uuid-1234',
+        playerSecret: 'secret-player-a-very-long-random-value',
+        round: 1,
+        cellIndex: 3,
+      });
+      expect(ownClaim.ok).toBe(true);
+
+      const validUnclaim = await socketA.emitWithAck('cell:unclaim', {
+        code: created.code,
+        playerId: 'player-a-uuid-1234',
+        playerSecret: 'secret-player-a-very-long-random-value',
+        round: 1,
+        cellIndex: 3,
+      });
+      expect(validUnclaim.ok).toBe(true);
+    } finally {
+      socketA.disconnect();
+      socketB.disconnect();
+    }
+  });
+
+  it('étape 2 : vérification adminKey, taille 3x3 + case centrale libre, mot de passe, maxPlayers, édition confirmée, mélange/taille -> nouvelle manche, duplication, renommer & exclure', async () => {
+    const adminSocket = await connectSocket(serverUrl, { origin: serverUrl });
+    const player1Socket = await connectSocket(serverUrl, { origin: ALLOWED_TEST_ORIGIN });
+    const player2Socket = await connectSocket(serverUrl, { origin: ALLOWED_TEST_ORIGIN });
+    const player3Socket = await connectSocket(serverUrl, { origin: ALLOWED_TEST_ORIGIN });
+
+    try {
+      // 1. Création 3x3 avec description, case centrale libre, réserve de 15 propositions, maxPlayers=2, mot de passe
+      const created = await adminSocket.emitWithAck('room:create', {
+        title: 'Mini Bingo 3x3',
+        description: 'Soirée express',
+        size: 3,
+        freeCenter: true,
+        cells: makeCells(9, 'Case3x3'),
+        pool: makeCells(15, 'Réserve'),
+        maxPlayers: 2,
+        password: 'secret-password-42',
+      });
+      expect(created.ok).toBe(true);
+      if (!created.ok) return;
+
+      expect(created.room.size).toBe(3);
+      expect(created.room.description).toBe('Soirée express');
+      expect(created.room.hasPassword).toBe(true);
+      expect(created.room.settings.freeCenter).toBe(true);
+      expect(created.room.settings.maxPlayers).toBe(2);
+      expect(created.room.rounds[0].cells[4].isFreeCenter).toBe(true);
+      expect(created.room.pool).toHaveLength(15);
+
+      // Mot de passe jamais stocké en clair
+      const storedRoom = await store.getRoom(created.code);
+      expect(storedRoom!.data.passwordHash).toBeTruthy();
+      expect(storedRoom!.data.passwordHash).not.toBe('secret-password-42');
+
+      // 2. Mot de passe vérifié à l'entrée
+      const wrongPwd = await player1Socket.emitWithAck('room:join', {
+        code: created.code,
+        playerId: 'p1-uuid-0001',
+        playerSecret: 'p1-secret-value-long-enough-1234',
+        pseudo: 'Chloé',
+        color: '#2563EB',
+        password: 'wrong-password',
+      });
+      expect(wrongPwd.ok).toBe(false);
+      if (!wrongPwd.ok) expect(wrongPwd.code).toBe('INVALID_PASSWORD');
+
+      const joinP1 = await player1Socket.emitWithAck('room:join', {
+        code: created.code,
+        playerId: 'p1-uuid-0001',
+        playerSecret: 'p1-secret-value-long-enough-1234',
+        pseudo: 'Chloé',
+        color: '#2563EB',
+        password: 'secret-password-42',
+      });
+      expect(joinP1.ok).toBe(true);
+
+      const joinP2 = await player2Socket.emitWithAck('room:join', {
+        code: created.code,
+        playerId: 'p2-uuid-0002',
+        playerSecret: 'p2-secret-value-long-enough-5678',
+        pseudo: 'David',
+        color: '#DC2626',
+        password: 'secret-password-42',
+      });
+      expect(joinP2.ok).toBe(true);
+
+      // 3. Limite maxPlayers=2 respectée
+      const joinP3Full = await player3Socket.emitWithAck('room:join', {
+        code: created.code,
+        playerId: 'p3-uuid-0003',
+        playerSecret: 'p3-secret-value-long-enough-9012',
+        pseudo: 'Emma',
+        color: '#059669',
+        password: 'secret-password-42',
+      });
+      expect(joinP3Full.ok).toBe(false);
+      if (!joinP3Full.ok) expect(joinP3Full.code).toBe('ROOM_FULL');
+
+      // 4. Case centrale libre (index 4 en 3x3) non cochable
+      const claimCenter = await player1Socket.emitWithAck('cell:claim', {
+        code: created.code,
+        playerId: 'p1-uuid-0001',
+        playerSecret: 'p1-secret-value-long-enough-1234',
+        round: 1,
+        cellIndex: 4,
+      });
+      expect(claimCenter.ok).toBe(false);
+      if (!claimCenter.ok) expect(claimCenter.code).toBe('CELL_FREE_CENTER');
+
+      // 5. Sécurité : toute action admin échoue avec une mauvaise adminKey
+      const badAdminMeta = await player1Socket.emitWithAck('room:update_meta', {
+        code: created.code,
+        adminKey: 'wrong-admin-key',
+        title: 'Piraté',
+      });
+      expect(badAdminMeta.ok).toBe(false);
+      if (!badAdminMeta.ok) expect(badAdminMeta.code).toBe('UNAUTHORIZED_ADMIN');
+
+      const badAdminKick = await player1Socket.emitWithAck('admin:kick_player', {
+        code: created.code,
+        adminKey: 'wrong-admin-key',
+        targetPlayerId: 'p2-uuid-0002',
+        removeClaims: true,
+      });
+      expect(badAdminKick.ok).toBe(false);
+      if (!badAdminKick.ok) expect(badAdminKick.code).toBe('UNAUTHORIZED_ADMIN');
+
+      // 6. Modifier le texte d'une case validée exige confirmation et efface la validation
+      const claim0 = await player1Socket.emitWithAck('cell:claim', {
+        code: created.code,
+        playerId: 'p1-uuid-0001',
+        playerSecret: 'p1-secret-value-long-enough-1234',
+        round: 1,
+        cellIndex: 0,
+      });
+      expect(claim0.ok).toBe(true);
+
+      // Changer seulement l'emoji ne demande pas de confirmation et conserve la validation
+      const editEmojiOnly = await adminSocket.emitWithAck('room:update_cell', {
+        code: created.code,
+        adminKey: created.adminKey,
+        round: 1,
+        cellIndex: 0,
+        text: 'Case3x3 1',
+        emoji: '🔥',
+      });
+      expect(editEmojiOnly.ok).toBe(true);
+      if (editEmojiOnly.ok) {
+        expect(editEmojiOnly.clearedClaims).toBe(false);
+        expect(editEmojiOnly.cell.claims).toHaveLength(1);
+        expect(editEmojiOnly.cell.emoji).toBe('🔥');
+      }
+
+      // Changer le texte sans confirmClearClaims -> refusé
+      const editTextNoConfirm = await adminSocket.emitWithAck('room:update_cell', {
+        code: created.code,
+        adminKey: created.adminKey,
+        round: 1,
+        cellIndex: 0,
+        text: 'Nouveau texte',
+        emoji: '🔥',
+      });
+      expect(editTextNoConfirm.ok).toBe(false);
+      if (!editTextNoConfirm.ok) expect(editTextNoConfirm.code).toBe('CONFIRMATION_REQUIRED');
+
+      // Changer le texte AVEC confirmClearClaims: true -> accepté & validations effacées
+      const editTextConfirmed = await adminSocket.emitWithAck('room:update_cell', {
+        code: created.code,
+        adminKey: created.adminKey,
+        round: 1,
+        cellIndex: 0,
+        text: 'Nouveau texte',
+        emoji: '🔥',
+        confirmClearClaims: true,
+      });
+      expect(editTextConfirmed.ok).toBe(true);
+      if (editTextConfirmed.ok) {
+        expect(editTextConfirmed.clearedClaims).toBe(true);
+        expect(editTextConfirmed.cell.claims).toHaveLength(0);
+      }
+
+      // 7. Admin renomme un joueur
+      const renamed = await adminSocket.emitWithAck('admin:rename_player', {
+        code: created.code,
+        adminKey: created.adminKey,
+        targetPlayerId: 'p2-uuid-0002',
+        pseudo: 'DavidModifié',
+      });
+      expect(renamed.ok).toBe(true);
+      if (renamed.ok) expect(renamed.player.pseudo).toBe('DavidModifié');
+
+      // 8. Admin exclut David en retirant ses cases -> notification room:kicked reçue + place libérée
+      const claim1 = await player2Socket.emitWithAck('cell:claim', {
+        code: created.code,
+        playerId: 'p2-uuid-0002',
+        playerSecret: 'p2-secret-value-long-enough-5678',
+        round: 1,
+        cellIndex: 1,
+      });
+      expect(claim1.ok).toBe(true);
+
+      const kickedPromise = new Promise<{ code: string; removedClaims: boolean }>((resolve) => {
+        player2Socket.once('room:kicked', (payload) => resolve(payload));
+      });
+
+      const kickRes = await adminSocket.emitWithAck('admin:kick_player', {
+        code: created.code,
+        adminKey: created.adminKey,
+        targetPlayerId: 'p2-uuid-0002',
+        removeClaims: true,
+      });
+      expect(kickRes.ok).toBe(true);
+      if (kickRes.ok) {
+        expect(kickRes.room.rounds[0].cells[1].claims).toHaveLength(0);
+      }
+
+      const kickedPayload = await kickedPromise;
+      expect(kickedPayload.code).toBe(created.code);
+      expect(kickedPayload.removedClaims).toBe(true);
+
+      // David exclu ne peut plus revenir
+      const rejoinKicked = await player2Socket.emitWithAck('room:join', {
+        code: created.code,
+        playerId: 'p2-uuid-0002',
+        playerSecret: 'p2-secret-value-long-enough-5678',
+        password: 'secret-password-42',
+      });
+      expect(rejoinKicked.ok).toBe(false);
+      if (!rejoinKicked.ok) expect(rejoinKicked.code).toBe('PLAYER_EXCLUDED');
+
+      // Emma peut maintenant entrer (1/2 actif) et garde ses cases quand exclue avec removeClaims: false
+      const joinP3Ok = await player3Socket.emitWithAck('room:join', {
+        code: created.code,
+        playerId: 'p3-uuid-0003',
+        playerSecret: 'p3-secret-value-long-enough-9012',
+        pseudo: 'Emma',
+        color: '#059669',
+        password: 'secret-password-42',
+      });
+      expect(joinP3Ok.ok).toBe(true);
+
+      const claim2 = await player3Socket.emitWithAck('cell:claim', {
+        code: created.code,
+        playerId: 'p3-uuid-0003',
+        playerSecret: 'p3-secret-value-long-enough-9012',
+        round: 1,
+        cellIndex: 2,
+      });
+      expect(claim2.ok).toBe(true);
+
+      const kickKeepClaims = await adminSocket.emitWithAck('admin:kick_player', {
+        code: created.code,
+        adminKey: created.adminKey,
+        targetPlayerId: 'p3-uuid-0003',
+        removeClaims: false,
+      });
+      expect(kickKeepClaims.ok).toBe(true);
+      if (kickKeepClaims.ok) {
+        expect(kickKeepClaims.room.rounds[0].cells[2].claims).toHaveLength(1);
+        expect(kickKeepClaims.room.rounds[0].cells[2].claims[0].playerId).toBe('p3-uuid-0003');
+      }
+
+      // 9. Mélanger démarre une nouvelle manche (Manche 2) depuis la réserve
+      const shuffled = await adminSocket.emitWithAck('room:shuffle', {
+        code: created.code,
+        adminKey: created.adminKey,
+        drawFromPool: true,
+      });
+      expect(shuffled.ok).toBe(true);
+      if (shuffled.ok) {
+        expect(shuffled.room.currentRound).toBe(2);
+        expect(shuffled.room.rounds).toHaveLength(2);
+        expect(shuffled.room.rounds[1].cells[4].isFreeCenter).toBe(true);
+        expect(shuffled.room.rounds[1].cells.every((c) => c.claims.length === 0)).toBe(true);
+      }
+
+      // 10. Changer la taille (3x3 -> 4x4) démarre une nouvelle manche (Manche 3) et désactive freeCenter
+      const resized = await adminSocket.emitWithAck('room:update_grid', {
+        code: created.code,
+        adminKey: created.adminKey,
+        size: 4,
+        freeCenter: true, // doit être ignoré sur taille paire 4x4
+        cells: makeCells(16, 'Grille4x4'),
+      });
+      expect(resized.ok).toBe(true);
+      if (resized.ok) {
+        expect(resized.startedNewRound).toBe(true);
+        expect(resized.room.currentRound).toBe(3);
+        expect(resized.room.size).toBe(4);
+        expect(resized.room.settings.freeCenter).toBe(false);
+        expect(resized.room.rounds[2].cells).toHaveLength(16);
+      }
+
+      // 11. Dupliquer une grille crée une nouvelle salle vierge avec nouvelle adminKey
+      const duplicated = await adminSocket.emitWithAck('room:duplicate', {
+        code: created.code,
+        adminKey: created.adminKey,
+      });
+      expect(duplicated.ok).toBe(true);
+      if (duplicated.ok) {
+        expect(duplicated.code).not.toBe(created.code);
+        expect(duplicated.adminKey).not.toBe(created.adminKey);
+        expect(duplicated.room.size).toBe(4);
+        expect(duplicated.room.title).toContain('(copie)');
+        expect(duplicated.room.currentRound).toBe(1);
+        expect(duplicated.room.players).toHaveLength(0);
+      }
+    } finally {
+      adminSocket.disconnect();
+      player1Socket.disconnect();
+      player2Socket.disconnect();
+      player3Socket.disconnect();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Étape 3 : Tests automatiques — Motifs, scores, règles & concurrence (latence + ETag 412)
+// ---------------------------------------------------------------------------
+
+describe('Bingo Live — Motifs gagnants et calcul des scores (Étape 3)', () => {
+  function makeEmptyRound3x3(freeCenter = false): RoomRound {
+    const cells: RoomCell[] = Array.from({ length: 9 }, (_, i) => ({
+      text: `Case ${i + 1}`,
+      emoji: '',
+      isFreeCenter: freeCenter && i === 4,
+      claims: [],
+    }));
+    return { round: 1, cells };
+  }
+
+  it('détecte lignes, colonnes, diagonales, quatre coins (optionnel) et carton plein, avec +1/case +3/motif et recalcul après annulation', () => {
+    const round = makeEmptyRound3x3(true);
+    const settings: RoomSettings = {
+      ...DEFAULT_ROOM_SETTINGS,
+      freeCenter: true,
+      patterns: { ...DEFAULT_WINNING_PATTERNS }, // lines, columns, diagonals, fullCard = true; fourCorners = false
+      victoryMode: 'collective',
+      pointsPerCell: 1,
+      pointsPerPattern: 3,
+    };
+
+    // Diagonale principale : indices 0 (Alice à t1), 4 (case libre), 8 (Bruno à t2 -> complète la diagonale)
+    round.cells[0].claims.push({ playerId: 'alice', at: '2026-01-01T10:00:01.000Z', status: 'approved' });
+    round.cells[8].claims.push({ playerId: 'bruno', at: '2026-01-01T10:00:02.000Z', status: 'approved' });
+    // Une validation en attente (pending) sur index 1 ne doit compter ni dans les points ni dans les motifs
+    round.cells[1].claims.push({ playerId: 'alice', at: '2026-01-01T10:00:03.000Z', status: 'pending' });
+
+    const summary1 = computeRoundScoring(round, 3, settings, ['alice', 'bruno']);
+    expect(summary1.completedPatterns.map((p) => p.id)).toEqual(['diag-main']);
+    expect(summary1.completedPatterns[0].completedByPlayerId).toBe('bruno');
+    expect(summary1.scoresByPlayer.get('alice')?.points).toBe(1); // 1 case, 0 motif
+    expect(summary1.scoresByPlayer.get('bruno')?.points).toBe(4); // 1 case + 3 bonus motif
+
+    // Ajoute les 2 autres coins (2 et 6) : fourCorners est false par défaut, mais diag-anti (2, 4, 6) est complétée par Alice !
+    round.cells[2].claims.push({ playerId: 'bruno', at: '2026-01-01T10:00:04.000Z', status: 'approved' });
+    round.cells[6].claims.push({ playerId: 'alice', at: '2026-01-01T10:00:05.000Z', status: 'approved' });
+
+    const summary2 = computeRoundScoring(round, 3, settings, ['alice', 'bruno']);
+    expect(summary2.completedPatterns.map((p) => p.id).sort()).toEqual(['diag-anti', 'diag-main']);
+    expect(summary2.scoresByPlayer.get('alice')?.points).toBe(2 + 3); // 2 cases + diag-anti
+    expect(summary2.scoresByPlayer.get('bruno')?.points).toBe(2 + 3); // 2 cases + diag-main
+
+    // Activation des 4 coins -> Alice (dernier coin posé à 10:00:05) reçoit le bonus four-corners
+    const withCorners: RoomSettings = {
+      ...settings,
+      patterns: { ...settings.patterns, fourCorners: true },
+    };
+    const summaryCorners = computeRoundScoring(round, 3, withCorners, ['alice', 'bruno']);
+    expect(summaryCorners.completedPatterns.map((p) => p.id).sort()).toEqual([
+      'diag-anti',
+      'diag-main',
+      'four-corners',
+    ]);
+    expect(summaryCorners.scoresByPlayer.get('alice')?.points).toBe(2 + 6);
+
+    // Annulation de la case 8 (Bruno) -> diag-main et four-corners disparaissent, scores recalculés !
+    round.cells[8].claims = [];
+    const afterUnclaim = computeRoundScoring(round, 3, withCorners, ['alice', 'bruno']);
+    expect(afterUnclaim.completedPatterns.map((p) => p.id)).toEqual(['diag-anti']);
+    expect(afterUnclaim.scoresByPlayer.get('bruno')?.points).toBe(1); // 1 case restante, 0 motif
+    expect(afterUnclaim.scoresByPlayer.get('alice')?.points).toBe(2 + 3); // 2 cases + diag-anti uniquement
+
+    // Remplit toute la grille -> carton plein + toutes les lignes/colonnes/diagonales
+    round.cells[1].claims = [{ playerId: 'alice', at: '2026-01-01T10:00:06.000Z', status: 'approved' }];
+    round.cells[3].claims = [{ playerId: 'alice', at: '2026-01-01T10:00:07.000Z', status: 'approved' }];
+    round.cells[5].claims = [{ playerId: 'bruno', at: '2026-01-01T10:00:08.000Z', status: 'approved' }];
+    round.cells[7].claims = [{ playerId: 'bruno', at: '2026-01-01T10:00:09.000Z', status: 'approved' }];
+    round.cells[8].claims = [{ playerId: 'bruno', at: '2026-01-01T10:00:10.000Z', status: 'approved' }];
+
+    const fullSummary = computeRoundScoring(round, 3, withCorners, ['alice', 'bruno']);
+    expect(fullSummary.completedPatterns.some((p) => p.id === 'full-card')).toBe(true);
+    const fullCard = fullSummary.completedPatterns.find((p) => p.id === 'full-card');
+    expect(fullCard?.completedByPlayerId).toBe('bruno');
+  });
+
+  it('gère la victoire individuelle en mode partagé avec progression indépendante par joueur', () => {
+    const round = makeEmptyRound3x3(false);
+    const settings: RoomSettings = {
+      ...DEFAULT_ROOM_SETTINGS,
+      cellMode: 'shared',
+      allowMultipleClaims: true,
+      maxClaimsPerCell: 0,
+      victoryMode: 'individual',
+      patterns: { ...DEFAULT_WINNING_PATTERNS },
+      pointsPerCell: 1,
+      pointsPerPattern: 3,
+    };
+
+    // Ligne 1 (0, 1, 2) : Alice valide 0, 1, 2 ; Bruno valide 0, 1 seulement (progression 2/3)
+    round.cells[0].claims.push(
+      { playerId: 'alice', at: '2026-01-01T10:00:01.000Z', status: 'approved' },
+      { playerId: 'bruno', at: '2026-01-01T10:00:02.000Z', status: 'approved' }
+    );
+    round.cells[1].claims.push(
+      { playerId: 'alice', at: '2026-01-01T10:00:03.000Z', status: 'approved' },
+      { playerId: 'bruno', at: '2026-01-01T10:00:04.000Z', status: 'approved' }
+    );
+    round.cells[2].claims.push({
+      playerId: 'alice',
+      at: '2026-01-01T10:00:05.000Z',
+      status: 'approved',
+    });
+
+    const summary = computeRoundScoring(round, 3, settings, ['alice', 'bruno']);
+    expect(summary.completedPatterns).toHaveLength(1);
+    expect(summary.completedPatterns[0].ownerPlayerId).toBe('alice');
+    expect(summary.scoresByPlayer.get('alice')?.points).toBe(3 + 3);
+    expect(summary.scoresByPlayer.get('alice')?.bestPatternProgress).toBe(1);
+    expect(summary.scoresByPlayer.get('bruno')?.points).toBe(2);
+    expect(summary.scoresByPlayer.get('bruno')?.bestPatternProgress).toBeCloseTo(2 / 3, 5);
+  });
+});
+
+describe('Bingo Live — Étape 3 : Concurrence N joueurs (latence + conflit ETag 412) et règles serveur', () => {
+  let store: MemoryRoomStore;
+  let server: BingoServerInstance;
+  let serverUrl: string;
+  const ALLOWED_TEST_ORIGIN = 'https://bingo-step3.example.com';
+
+  beforeAll(async () => {
+    store = new MemoryRoomStore({ latencyMs: 12 });
+    server = createBingoServer({
+      store,
+      allowedOrigins: ALLOWED_TEST_ORIGIN,
+      presenceFlushIntervalMs: 180_000,
+      allowMissingOrigin: false,
+    });
+    await new Promise<void>((resolve) => {
+      server.httpServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = server.httpServer.address() as AddressInfo;
+    serverUrl = `http://127.0.0.1:${addr.port}`;
+  });
+
+  afterAll(async () => {
+    await server.close();
+  });
+
+  it('N=10 validations simultanées de la même case avec latence simulée et conflit ETag 412 -> strictement 1 seul gagnant', async () => {
+    const N = 10;
+    const sockets: TestSocket[] = [];
+    try {
+      for (let i = 0; i < N; i += 1) {
+        sockets.push(await connectSocket(serverUrl, { origin: ALLOWED_TEST_ORIGIN }));
+      }
+
+      const created = await sockets[0].emitWithAck('room:create', {
+        title: 'Stress Concurrence',
+        size: 3,
+        cells: makeCells(9, 'Rush'),
+      });
+      expect(created.ok).toBe(true);
+      if (!created.ok) return;
+
+      // Inscrit les N joueurs
+      for (let i = 0; i < N; i += 1) {
+        const joined = await sockets[i].emitWithAck('room:join', {
+          code: created.code,
+          playerId: `rush-player-${String(i).padStart(2, '0')}-uuid`,
+          playerSecret: `rush-secret-${String(i).padStart(2, '0')}-very-long-token`,
+          pseudo: `Joueur${i + 1}`,
+          color: '#2563EB',
+        });
+        expect(joined.ok).toBe(true);
+      }
+
+      // Injecte un conflit ETag 412 déterministe sur la toute première écriture concurrente
+      const conflictsBefore = store.conflictCount;
+      store.injectNextWriteConflict(created.code);
+
+      // Lance N clics simultanés sur la même case (index 4) avec latence simulée
+      const results = await Promise.all(
+        sockets.map((sock, i) =>
+          sock.emitWithAck('cell:claim', {
+            code: created.code,
+            playerId: `rush-player-${String(i).padStart(2, '0')}-uuid`,
+            playerSecret: `rush-secret-${String(i).padStart(2, '0')}-very-long-token`,
+            round: 1,
+            cellIndex: 4,
+          })
+        )
+      );
+
+      const winners = results.filter((r) => r.ok);
+      const losers = results.filter((r) => !r.ok);
+
+      expect(store.conflictCount).toBeGreaterThan(conflictsBefore);
+      expect(winners).toHaveLength(1);
+      expect(losers).toHaveLength(N - 1);
+
+      const winnerRes = winners[0];
+      expect(winnerRes.ok).toBe(true);
+      if (!winnerRes.ok) return;
+
+      for (const loser of losers) {
+        if (!loser.ok) {
+          expect(loser.code).toBe('CELL_ALREADY_CLAIMED');
+          expect(loser.error).toMatch(/^Trop tard, Joueur\d+ a été plus rapide$/);
+        }
+      }
+
+      // Vérifie dans le store qu'il n'y a strictement qu'une seule validation persistée
+      const finalStored = await store.getRoom(created.code);
+      expect(finalStored?.data.rounds[0].cells[4].claims).toHaveLength(1);
+      expect(finalStored?.data.rounds[0].cells[4].claims[0].playerId).toBe(winnerRes.claim.playerId);
+    } finally {
+      for (const sock of sockets) sock.disconnect();
+    }
+  });
+
+  it('applique mode partagé, politiques d’annulation, accord admin, délai minimal, états/chrono et nouvelle manche', async () => {
+    store.setLatencyMs(0);
+    const adminSock = await connectSocket(serverUrl, { origin: serverUrl });
+    const p1Sock = await connectSocket(serverUrl, { origin: ALLOWED_TEST_ORIGIN });
+    const p2Sock = await connectSocket(serverUrl, { origin: ALLOWED_TEST_ORIGIN });
+
+    try {
+      const created = await adminSock.emitWithAck('room:create', {
+        title: 'Test Règles Étape 3',
+        size: 3,
+        cells: makeCells(9, 'Règle'),
+      });
+      expect(created.ok).toBe(true);
+      if (!created.ok) return;
+
+      const joinAdmin = await adminSock.emitWithAck('room:join', {
+        code: created.code,
+        playerId: 'adm-uuid-0001',
+        playerSecret: 'adm-secret-very-long-0001',
+        pseudo: 'Admin',
+        color: '#4F46E5',
+        adminKey: created.adminKey,
+      });
+      expect(joinAdmin.ok).toBe(true);
+
+      const joinP1 = await p1Sock.emitWithAck('room:join', {
+        code: created.code,
+        playerId: 'p1-s3-uuid-0001',
+        playerSecret: 'p1-s3-secret-very-long-0001',
+        pseudo: 'Léo',
+        color: '#2563EB',
+      });
+      expect(joinP1.ok).toBe(true);
+
+      const joinP2 = await p2Sock.emitWithAck('room:join', {
+        code: created.code,
+        playerId: 'p2-s3-uuid-0002',
+        playerSecret: 'p2-s3-secret-very-long-0002',
+        pseudo: 'Maya',
+        color: '#DC2626',
+      });
+      expect(joinP2.ok).toBe(true);
+
+      // 1. Sécurité : un non-admin ne peut pas modifier les règles
+      const badRules = await p1Sock.emitWithAck('admin:update_rules', {
+        code: created.code,
+        adminKey: 'mauvaise-cle',
+        cellMode: 'shared',
+      });
+      expect(badRules.ok).toBe(false);
+      if (!badRules.ok) expect(badRules.code).toBe('UNAUTHORIZED_ADMIN');
+
+      // 2. Mode partagé : deux joueurs valident la même case avec deux horodatages
+      const setShared = await adminSock.emitWithAck('admin:update_rules', {
+        code: created.code,
+        adminKey: created.adminKey,
+        cellMode: 'shared',
+        victoryMode: 'individual',
+        cancelPolicy: 'admin_only',
+        timeDisplayMode: 'relative',
+      });
+      expect(setShared.ok).toBe(true);
+      if (setShared.ok) {
+        expect(setShared.room.settings.cellMode).toBe('shared');
+        expect(setShared.room.settings.victoryMode).toBe('individual');
+        expect(setShared.room.settings.cancelPolicy).toBe('admin_only');
+        expect(setShared.room.settings.timeDisplayMode).toBe('relative');
+      }
+
+      const c1 = await p1Sock.emitWithAck('cell:claim', {
+        code: created.code,
+        playerId: 'p1-s3-uuid-0001',
+        playerSecret: 'p1-s3-secret-very-long-0001',
+        round: 1,
+        cellIndex: 0,
+      });
+      const c2 = await p2Sock.emitWithAck('cell:claim', {
+        code: created.code,
+        playerId: 'p2-s3-uuid-0002',
+        playerSecret: 'p2-s3-secret-very-long-0002',
+        round: 1,
+        cellIndex: 0,
+      });
+      expect(c1.ok).toBe(true);
+      expect(c2.ok).toBe(true);
+
+      const storedShared = await store.getRoom(created.code);
+      expect(storedShared?.data.rounds[0].cells[0].claims).toHaveLength(2);
+
+      // 3. Politique d'annulation admin_only : Léo ne peut pas annuler sa propre case, mais Admin peut
+      const p1CancelBlocked = await p1Sock.emitWithAck('cell:unclaim', {
+        code: created.code,
+        playerId: 'p1-s3-uuid-0001',
+        playerSecret: 'p1-s3-secret-very-long-0001',
+        round: 1,
+        cellIndex: 0,
+      });
+      expect(p1CancelBlocked.ok).toBe(false);
+      if (!p1CancelBlocked.ok) expect(p1CancelBlocked.code).toBe('CANCEL_NOT_ALLOWED');
+
+      const adminCancelOk = await adminSock.emitWithAck('cell:unclaim', {
+        code: created.code,
+        playerId: 'adm-uuid-0001',
+        playerSecret: 'adm-secret-very-long-0001',
+        round: 1,
+        cellIndex: 0,
+        targetPlayerId: 'p1-s3-uuid-0001',
+        adminKey: created.adminKey,
+      });
+      expect(adminCancelOk.ok).toBe(true);
+      if (adminCancelOk.ok) expect(adminCancelOk.removedPlayerId).toBe('p1-s3-uuid-0001');
+
+      // Politique everyone : Léo peut annuler la case de Maya
+      await adminSock.emitWithAck('admin:update_rules', {
+        code: created.code,
+        adminKey: created.adminKey,
+        cancelPolicy: 'everyone',
+      });
+      const everyoneCancel = await p1Sock.emitWithAck('cell:unclaim', {
+        code: created.code,
+        playerId: 'p1-s3-uuid-0001',
+        playerSecret: 'p1-s3-secret-very-long-0001',
+        round: 1,
+        cellIndex: 0,
+        targetPlayerId: 'p2-s3-uuid-0002',
+      });
+      expect(everyoneCancel.ok).toBe(true);
+
+      // 4. Accord de l'admin + mode exclusif
+      await adminSock.emitWithAck('admin:update_rules', {
+        code: created.code,
+        adminKey: created.adminKey,
+        cellMode: 'exclusive',
+        requireAdminApproval: true,
+        claimCooldownSeconds: 0,
+      });
+
+      const pendingClaim = await p1Sock.emitWithAck('cell:claim', {
+        code: created.code,
+        playerId: 'p1-s3-uuid-0001',
+        playerSecret: 'p1-s3-secret-very-long-0001',
+        round: 1,
+        cellIndex: 2,
+      });
+      expect(pendingClaim.ok).toBe(true);
+      if (pendingClaim.ok) {
+        expect(pendingClaim.pendingApproval).toBe(true);
+        expect(pendingClaim.claim.status).toBe('pending');
+      }
+
+      // Un autre joueur ne peut pas prendre la case déjà en attente en mode exclusif
+      const blockedByPending = await p2Sock.emitWithAck('cell:claim', {
+        code: created.code,
+        playerId: 'p2-s3-uuid-0002',
+        playerSecret: 'p2-s3-secret-very-long-0002',
+        round: 1,
+        cellIndex: 2,
+      });
+      expect(blockedByPending.ok).toBe(false);
+      if (!blockedByPending.ok) expect(blockedByPending.code).toBe('CELL_PENDING_APPROVAL');
+
+      // Délai minimal entre deux validations : activé à 5 s, Léo qui vient de valider case 2 est bloqué sur case 3
+      await adminSock.emitWithAck('admin:update_rules', {
+        code: created.code,
+        adminKey: created.adminKey,
+        claimCooldownSeconds: 5,
+      });
+
+      const cooldownHit = await p1Sock.emitWithAck('cell:claim', {
+        code: created.code,
+        playerId: 'p1-s3-uuid-0001',
+        playerSecret: 'p1-s3-secret-very-long-0001',
+        round: 1,
+        cellIndex: 3,
+      });
+      expect(cooldownHit.ok).toBe(false);
+      if (!cooldownHit.ok) expect(cooldownHit.code).toBe('COOLDOWN_ACTIVE');
+
+      // Remet le délai à 0 pour tester le refus sur une demande de Maya
+      await adminSock.emitWithAck('admin:update_rules', {
+        code: created.code,
+        adminKey: created.adminKey,
+        claimCooldownSeconds: 0,
+      });
+
+      // Admin accepte la validation en attente de Léo
+      const approved = await adminSock.emitWithAck('admin:review_claim', {
+        code: created.code,
+        adminKey: created.adminKey,
+        round: 1,
+        cellIndex: 2,
+        targetPlayerId: 'p1-s3-uuid-0001',
+        decision: 'approve',
+      });
+      expect(approved.ok).toBe(true);
+      if (approved.ok) {
+        expect(approved.cell.claims[0].status).toBe('approved');
+      }
+
+      // Maya fait une demande sur case 5, puis Admin la refuse
+      const pendingMaya = await p2Sock.emitWithAck('cell:claim', {
+        code: created.code,
+        playerId: 'p2-s3-uuid-0002',
+        playerSecret: 'p2-s3-secret-very-long-0002',
+        round: 1,
+        cellIndex: 5,
+      });
+      expect(pendingMaya.ok).toBe(true);
+
+      const rejected = await adminSock.emitWithAck('admin:review_claim', {
+        code: created.code,
+        adminKey: created.adminKey,
+        round: 1,
+        cellIndex: 5,
+        targetPlayerId: 'p2-s3-uuid-0002',
+        decision: 'reject',
+      });
+      expect(rejected.ok).toBe(true);
+      if (rejected.ok) {
+        expect(rejected.cell.claims).toHaveLength(0);
+      }
+
+      // 5. États de partie : pause verrouille la grille, chrono activé
+      const paused = await adminSock.emitWithAck('admin:update_status', {
+        code: created.code,
+        adminKey: created.adminKey,
+        status: 'paused',
+        timerEnabled: true,
+        timerDurationSeconds: 600,
+      });
+      expect(paused.ok).toBe(true);
+      if (paused.ok) {
+        expect(paused.room.status).toBe('paused');
+        expect(paused.room.timer.enabled).toBe(true);
+        expect(paused.room.timer.durationSeconds).toBe(600);
+        expect(paused.room.timer.runningSince).toBeNull();
+      }
+
+      const claimWhilePaused = await p2Sock.emitWithAck('cell:claim', {
+        code: created.code,
+        playerId: 'p2-s3-uuid-0002',
+        playerSecret: 'p2-s3-secret-very-long-0002',
+        round: 1,
+        cellIndex: 6,
+      });
+      expect(claimWhilePaused.ok).toBe(false);
+      if (!claimWhilePaused.ok) expect(claimWhilePaused.code).toBe('ROOM_NOT_ACTIVE');
+
+      // 6. Nouvelle manche : archive la précédente et conserve tous les joueurs
+      const newRound = await adminSock.emitWithAck('room:new_round', {
+        code: created.code,
+        adminKey: created.adminKey,
+        shuffle: false,
+      });
+      expect(newRound.ok).toBe(true);
+      if (newRound.ok) {
+        expect(newRound.room.currentRound).toBe(2);
+        expect(newRound.room.status).toBe('active');
+        expect(newRound.room.rounds).toHaveLength(2);
+        expect(newRound.room.rounds[0].endedAt).toBeTruthy();
+        expect(newRound.room.rounds[0].cells[2].claims).toHaveLength(1); // manche 1 archivée intacte
+        expect(newRound.room.rounds[1].cells.every((c) => c.claims.length === 0)).toBe(true);
+        expect(newRound.room.players).toHaveLength(3); // tous les joueurs conservés
+      }
+    } finally {
+      adminSock.disconnect();
+      p1Sock.disconnect();
+      p2Sock.disconnect();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Étape 4 : Vie de la partie (réactions éphémères 1/s, présence, alerte 1 case,
+// statistiques de résultats & export CSV)
+// ---------------------------------------------------------------------------
+
+describe('Bingo Live — Étape 4 : Vie de la partie, statistiques & exports', () => {
+  it('détecte les motifs « plus qu’une case », calcule les statistiques de manche et sécurise l’export CSV', () => {
+    const cells: RoomCell[] = Array.from({ length: 9 }, (_, i) => ({
+      text: i === 0 ? '=SUM(A1:A2) risqué' : `Case "spéciale" ${i + 1}`,
+      emoji: i === 0 ? '🔥' : '',
+      isFreeCenter: false,
+      claims: [],
+    }));
+    cells[0].claims.push({
+      playerId: 'alice',
+      at: '2026-01-01T10:00:01.000Z',
+      status: 'approved',
+    });
+    cells[1].claims.push({
+      playerId: 'bruno',
+      at: '2026-01-01T10:00:05.000Z',
+      status: 'approved',
+    });
+    const round: RoomRound = { round: 1, cells };
+
+    const scoring = computeRoundScoring(
+      round,
+      3,
+      { ...DEFAULT_ROOM_SETTINGS, victoryMode: 'collective' },
+      ['alice', 'bruno']
+    );
+    expect(scoring.completedPatterns).toHaveLength(0);
+    expect(scoring.almostCompletedPatterns.some((ap) => ap.id === 'line-0' && ap.missingCellIndex === 2)).toBe(true);
+    expect(scoring.almostWinningCellIndices.has(2)).toBe(true);
+
+    const events: RoomEvent[] = [
+      {
+        id: 'e1',
+        type: 'cell_claimed',
+        round: 1,
+        cellIndex: 0,
+        playerId: 'alice',
+        at: '2026-01-01T10:00:01.000Z',
+      },
+      {
+        id: 'e2',
+        type: 'cell_claimed',
+        round: 1,
+        cellIndex: 1,
+        playerId: 'bruno',
+        at: '2026-01-01T10:00:05.000Z',
+      },
+      {
+        id: 'e3',
+        type: 'cell_unclaimed',
+        round: 1,
+        cellIndex: 1,
+        playerId: 'bruno',
+        at: '2026-01-01T10:00:07.000Z',
+      },
+      {
+        id: 'e4',
+        type: 'cell_claimed',
+        round: 1,
+        cellIndex: 1,
+        playerId: 'bruno',
+        at: '2026-01-01T10:00:09.000Z',
+      },
+    ];
+
+    const stats = computeRoundStatistics(1, events);
+    expect(stats.firstValidation).toEqual({
+      playerId: 'alice',
+      cellIndex: 0,
+      at: '2026-01-01T10:00:01.000Z',
+    });
+    expect(stats.mostActivePlayer).toEqual({
+      playerId: 'bruno',
+      actionCount: 3,
+    });
+    expect(stats.replayEvents).toHaveLength(4);
+
+    // Export CSV : BOM UTF-8, neutralisation de formule tableur (=SUM...) et guillemets doublés
+    const fakeRoom: PublicRoomState = {
+      code: 'ABC123',
+      title: 'Soirée CSV',
+      description: '',
+      size: 3,
+      status: 'finished',
+      createdAt: '2026-01-01T09:59:00.000Z',
+      lastActivityAt: '2026-01-01T10:00:09.000Z',
+      currentRound: 1,
+      hasPassword: false,
+      settings: { ...DEFAULT_ROOM_SETTINGS },
+      timer: { enabled: false, startedAt: null, durationSeconds: null, elapsedMs: 0, runningSince: null },
+      pool: [],
+      players: [
+        {
+          id: 'alice',
+          pseudo: '=Alice',
+          color: '#2563EB',
+          joinedAt: '2026-01-01T09:59:10.000Z',
+          lastSeenAt: '2026-01-01T10:00:09.000Z',
+          online: true,
+        },
+        {
+          id: 'bruno',
+          pseudo: 'Bruno',
+          color: '#DC2626',
+          joinedAt: '2026-01-01T09:59:20.000Z',
+          lastSeenAt: '2026-01-01T10:00:09.000Z',
+          online: true,
+        },
+      ],
+      rounds: [round],
+      events,
+    };
+
+    const csv = buildHistoryCsv(fakeRoom, 1);
+    expect(csv.startsWith('\uFEFF')).toBe(true);
+    expect(csv).toContain("'=Alice");
+    expect(csv).toContain("'=SUM(A1:A2) risqué");
+    expect(csv).toContain('"Case ""spéciale"" 2"');
+  });
+
+  it('diffuse les réactions éphémères (1/s max, 0 écriture Drive), met à jour lastSeenByPlayerId sur presence:ping et persiste oneCellLeftAlert', async () => {
+    const store = new MemoryRoomStore();
+    const server = createBingoServer({
+      store,
+      allowedOrigins: 'https://bingo-step4.example.com',
+      presenceFlushIntervalMs: 180_000,
+      allowMissingOrigin: false,
+    });
+
+    await new Promise<void>((resolve) => {
+      server.httpServer.listen(0, '127.0.0.1', () => resolve());
+    });
+    const addr = server.httpServer.address() as AddressInfo;
+    const url = `http://127.0.0.1:${addr.port}`;
+
+    const sockA = await connectSocket(url, { origin: url });
+    const sockB = await connectSocket(url, { origin: 'https://bingo-step4.example.com' });
+
+    try {
+      const created = await sockA.emitWithAck('room:create', {
+        title: 'Test Étape 4',
+        size: 3,
+        cells: makeCells(9, 'Vie'),
+      });
+      expect(created.ok).toBe(true);
+      if (!created.ok) return;
+      expect(created.room.settings.oneCellLeftAlert).toBe(true);
+
+      await sockA.emitWithAck('room:join', {
+        code: created.code,
+        playerId: 's4-alice-uuid-0001',
+        playerSecret: 's4-alice-secret-very-long-0001',
+        pseudo: 'Alice',
+        color: '#2563EB',
+        adminKey: created.adminKey,
+      });
+      await sockB.emitWithAck('room:join', {
+        code: created.code,
+        playerId: 's4-bruno-uuid-0002',
+        playerSecret: 's4-bruno-secret-very-long-0002',
+        pseudo: 'Bruno',
+        color: '#DC2626',
+      });
+
+      // Option admin oneCellLeftAlert modifiable et persistée
+      const toggleOff = await sockA.emitWithAck('admin:update_rules', {
+        code: created.code,
+        adminKey: created.adminKey,
+        oneCellLeftAlert: false,
+      });
+      expect(toggleOff.ok).toBe(true);
+      if (toggleOff.ok) {
+        expect(toggleOff.room.settings.oneCellLeftAlert).toBe(false);
+      }
+
+      // Réaction éphémère : reçue par Bruno + 0 écriture store
+      const writesBeforeReactions = store.writeCount;
+      const receivedPromise = new Promise<ReactionReceivedEvent>((resolve) => {
+        sockB.once('reaction:received', (payload) => resolve(payload));
+      });
+
+      const react1 = await sockA.emitWithAck('reaction:send', {
+        code: created.code,
+        playerId: 's4-alice-uuid-0001',
+        playerSecret: 's4-alice-secret-very-long-0001',
+        emoji: '🔥',
+      });
+      expect(react1.ok).toBe(true);
+
+      const received = await receivedPromise;
+      expect(received.emoji).toBe('🔥');
+      expect(received.pseudo).toBe('Alice');
+      expect(received.color).toBe('#2563EB');
+
+      // 2e réaction dans la même seconde -> RATE_LIMITED
+      const reactTooFast = await sockA.emitWithAck('reaction:send', {
+        code: created.code,
+        playerId: 's4-alice-uuid-0001',
+        playerSecret: 's4-alice-secret-very-long-0001',
+        emoji: '👏',
+      });
+      expect(reactTooFast.ok).toBe(false);
+      if (!reactTooFast.ok) {
+        expect(reactTooFast.code).toBe('RATE_LIMITED');
+      }
+
+      // presence:ping diffuse lastSeenByPlayerId sans aucune écriture store
+      const presencePromise = new Promise<RoomPresenceEvent>((resolve) => {
+        sockB.once('room:presence', (payload) => resolve(payload));
+      });
+      const pingAck = await sockA.emitWithAck('presence:ping', {
+        code: created.code,
+        playerId: 's4-alice-uuid-0001',
+      });
+      expect(pingAck.ok).toBe(true);
+      const presenceEv = await presencePromise;
+      expect(presenceEv.lastSeenByPlayerId?.['s4-alice-uuid-0001']).toBeTruthy();
+
+      expect(store.writeCount).toBe(writesBeforeReactions);
+    } finally {
+      sockA.disconnect();
+      sockB.disconnect();
+      await server.close();
+    }
+  });
+});
+
+// Test d'intégration optionnel contre Google Drive réel si TEST_DRIVE_FOLDER_ID + creds OAuth2 sont fournis
+const hasDriveIntegrationEnv = Boolean(
+  process.env.TEST_DRIVE_FOLDER_ID &&
+    process.env.GOOGLE_CLIENT_ID &&
+    process.env.GOOGLE_CLIENT_SECRET &&
+    process.env.GOOGLE_REFRESH_TOKEN
+);
+
+describe.skipIf(!hasDriveIntegrationEnv)(
+  'Intégration Google Drive réelle (TEST_DRIVE_FOLDER_ID)',
+  () => {
+    it('crée, lit, met à jour avec If-Match et supprime un fichier dans TEST_DRIVE_FOLDER_ID', async () => {
+      const driveStore = new DriveRoomStore({
+        overrideFolderId: process.env.TEST_DRIVE_FOLDER_ID,
+      });
+      expect(driveStore.isConfigured()).toBe(true);
+      const result = await driveStore.testRoundTrip();
+      expect(result.ok).toBe(true);
+      expect(result.steps.create).toBe(true);
+      expect(result.steps.read).toBe(true);
+      expect(result.steps.updateWithEtag).toBe(true);
+      expect(result.steps.cleanup).toBe(true);
+    });
+  }
+);

@@ -1,0 +1,582 @@
+import { Readable } from 'node:stream';
+import { google, type drive_v3 } from 'googleapis';
+import type { RoomData } from '../../shared/types.ts';
+import {
+  buildAppProperties,
+  EtagConflictError,
+  StorageNotConfiguredError,
+  type DriveRoundTripResult,
+  type RoomStore,
+  type StorageStatus,
+  type StoredRoom,
+} from './types.ts';
+
+export interface DriveEnvCredentials {
+  clientId: string;
+  clientSecret: string;
+  refreshToken: string;
+  folderId: string;
+}
+
+export interface OwnerSessionCredentials {
+  accessToken: string;
+  folderId: string;
+  folderName: string | null;
+  ownerEmail: string | null;
+}
+
+export interface DriveFolderItem {
+  id: string;
+  name: string;
+  modifiedTime?: string | null;
+}
+
+const VALID_ROOM_CODE_RE = /^[A-Z0-9]{6}$/;
+
+function assertSafeRoomCode(code: string): string {
+  const normalized = code.trim().toUpperCase();
+  if (!VALID_ROOM_CODE_RE.test(normalized)) {
+    throw new Error(`Code de salle invalide: ${code}`);
+  }
+  return normalized;
+}
+
+function assertSafeDriveId(id: string): string {
+  const trimmed = id.trim();
+  if (!/^[a-zA-Z0-9_-]{5,128}$/.test(trimmed)) {
+    throw new Error('Identifiant de dossier Google Drive invalide');
+  }
+  return trimmed;
+}
+
+function getHttpStatus(error: unknown): number | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const err = error as {
+    code?: number | string;
+    status?: number;
+    response?: { status?: number };
+  };
+  if (typeof err.response?.status === 'number') return err.response.status;
+  if (typeof err.status === 'number') return err.status;
+  if (typeof err.code === 'number') return err.code;
+  return undefined;
+}
+
+function extractEtag(headers: unknown, fallbackVersion?: string | null): string {
+  if (headers && typeof headers === 'object') {
+    const h = headers as Record<string, unknown>;
+    const raw = h['etag'] ?? h['ETag'];
+    if (typeof raw === 'string' && raw.length > 0) {
+      return raw;
+    }
+    if (typeof (headers as { get?: (k: string) => string | null }).get === 'function') {
+      const viaGet = (headers as { get: (k: string) => string | null }).get('etag');
+      if (viaGet) return viaGet;
+    }
+  }
+  return fallbackVersion ? `W/"v-${fallbackVersion}"` : '';
+}
+
+function isStrongOrWeakEtag(etag: string): boolean {
+  return etag.startsWith('"') || etag.startsWith('W/"');
+}
+
+function readEnvCredentials(overrideFolderId?: string): DriveEnvCredentials | null {
+  const clientId = process.env.GOOGLE_CLIENT_ID?.trim();
+  const clientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim();
+  const refreshToken = process.env.GOOGLE_REFRESH_TOKEN?.trim();
+  const folderId = (overrideFolderId ?? process.env.GOOGLE_DRIVE_FOLDER_ID)?.trim();
+
+  if (clientId && clientSecret && refreshToken && folderId) {
+    return { clientId, clientSecret, refreshToken, folderId };
+  }
+  return null;
+}
+
+/**
+ * Implémentation Google Drive API v3 de RoomStore.
+ * Chaque salle est stockée dans un fichier `room-{code}.json` dans GOOGLE_DRIVE_FOLDER_ID
+ * avec appProperties { roomCode, status, lastActivityAt } et contrôle optimiste If-Match / ETag.
+ *
+ * Supporte :
+ * 1) Variables d'environnement serveur (GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
+ *    GOOGLE_REFRESH_TOKEN, GOOGLE_DRIVE_FOLDER_ID) — mode production autonome (ex. Cloud Run).
+ * 2) Session Drive du propriétaire (jeton Bearer transmis côté serveur en mémoire après
+ *    connexion Google du propriétaire uniquement) — jamais stocké sur disque ni exposé aux joueurs.
+ */
+export class DriveRoomStore implements RoomStore {
+  private envCreds: DriveEnvCredentials | null;
+  private ownerSession: OwnerSessionCredentials | null = null;
+  private envDriveClient: drive_v3.Drive | null = null;
+  private ownerDriveClient: drive_v3.Drive | null = null;
+  private readonly fileIdByCode = new Map<string, string>();
+
+  constructor(options?: { envCreds?: DriveEnvCredentials | null; overrideFolderId?: string }) {
+    this.envCreds =
+      options?.envCreds !== undefined
+        ? options.envCreds
+        : readEnvCredentials(options?.overrideFolderId);
+
+    if (this.envCreds) {
+      const oauth2Client = new google.auth.OAuth2(
+        this.envCreds.clientId,
+        this.envCreds.clientSecret
+      );
+      oauth2Client.setCredentials({ refresh_token: this.envCreds.refreshToken });
+      this.envDriveClient = google.drive({ version: 'v3', auth: oauth2Client });
+    }
+  }
+
+  getStatus(): StorageStatus {
+    if (this.envCreds && this.envDriveClient) {
+      return {
+        mode: 'drive-env',
+        configured: true,
+        folderId: this.envCreds.folderId,
+        folderName: null,
+        ownerEmail: null,
+      };
+    }
+    if (this.ownerSession && this.ownerDriveClient) {
+      return {
+        mode: 'drive-owner-session',
+        configured: true,
+        folderId: this.ownerSession.folderId,
+        folderName: this.ownerSession.folderName,
+        ownerEmail: this.ownerSession.ownerEmail,
+      };
+    }
+    return {
+      mode: 'unconfigured',
+      configured: false,
+      folderId: null,
+      folderName: null,
+      ownerEmail: null,
+    };
+  }
+
+  isConfigured(): boolean {
+    return Boolean(
+      (this.envCreds && this.envDriveClient) || (this.ownerSession && this.ownerDriveClient)
+    );
+  }
+
+  /**
+   * Configure le Drive du propriétaire en mémoire serveur à partir d'un jeton OAuth2 vérifié.
+   * Ne remplace jamais une configuration serveur via variables d'environnement.
+   */
+  setOwnerSession(session: OwnerSessionCredentials): void {
+    const safeFolderId = assertSafeDriveId(session.folderId);
+    const oauth2Client = new google.auth.OAuth2();
+    oauth2Client.setCredentials({ access_token: session.accessToken });
+    this.ownerSession = {
+      ...session,
+      folderId: safeFolderId,
+    };
+    this.ownerDriveClient = google.drive({ version: 'v3', auth: oauth2Client });
+    this.fileIdByCode.clear();
+  }
+
+  clearOwnerSession(): void {
+    this.ownerSession = null;
+    this.ownerDriveClient = null;
+    this.fileIdByCode.clear();
+  }
+
+  private getActiveClient(): { drive: drive_v3.Drive; folderId: string } {
+    if (this.envCreds && this.envDriveClient) {
+      return { drive: this.envDriveClient, folderId: this.envCreds.folderId };
+    }
+    if (this.ownerSession && this.ownerDriveClient) {
+      return { drive: this.ownerDriveClient, folderId: this.ownerSession.folderId };
+    }
+    throw new StorageNotConfiguredError();
+  }
+
+  private async findRoomFile(
+    drive: drive_v3.Drive,
+    folderId: string,
+    safeCode: string
+  ): Promise<{ id: string; version?: string | null } | null> {
+    const safeFolderId = assertSafeDriveId(folderId);
+    const fileName = `room-${safeCode}.json`;
+    const listRes = await drive.files.list({
+      q: `name = '${fileName}' and '${safeFolderId}' in parents and trashed = false`,
+      fields: 'files(id, name, version)',
+      pageSize: 1,
+      spaces: 'drive',
+    });
+    const file = listRes.data.files?.[0];
+    if (!file?.id) return null;
+    this.fileIdByCode.set(safeCode, file.id);
+    return { id: file.id, version: file.version };
+  }
+
+  async getRoom(code: string): Promise<StoredRoom | null> {
+    const safeCode = assertSafeRoomCode(code);
+    const { drive, folderId } = this.getActiveClient();
+
+    let fileId = this.fileIdByCode.get(safeCode) ?? null;
+    if (!fileId) {
+      const found = await this.findRoomFile(drive, folderId, safeCode);
+      if (!found) return null;
+      fileId = found.id;
+    }
+
+    try {
+      // Récupère métadonnées (ETag HTTP fiable) + contenu JSON
+      const [metaRes, mediaRes] = await Promise.all([
+        drive.files.get({
+          fileId,
+          fields: 'id, name, version, appProperties, trashed',
+        }),
+        drive.files.get(
+          {
+            fileId,
+            alt: 'media',
+          },
+          { responseType: 'text' }
+        ),
+      ]);
+
+      if (metaRes.data.trashed) {
+        this.fileIdByCode.delete(safeCode);
+        return null;
+      }
+
+      const rawBody =
+        typeof mediaRes.data === 'string'
+          ? mediaRes.data
+          : JSON.stringify(mediaRes.data);
+      const parsed = JSON.parse(rawBody) as RoomData;
+      const etag =
+        extractEtag(metaRes.headers, metaRes.data.version) ||
+        extractEtag(mediaRes.headers, metaRes.data.version);
+
+      return {
+        data: parsed,
+        etag,
+        fileId,
+        appProperties: buildAppProperties(parsed),
+      };
+    } catch (err) {
+      const status = getHttpStatus(err);
+      if (status === 404) {
+        this.fileIdByCode.delete(safeCode);
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  async createRoom(room: RoomData): Promise<StoredRoom> {
+    const safeCode = assertSafeRoomCode(room.code);
+    const { drive, folderId } = this.getActiveClient();
+    const safeFolderId = assertSafeDriveId(folderId);
+
+    const existing = await this.findRoomFile(drive, safeFolderId, safeCode);
+    if (existing) {
+      throw new EtagConflictError(safeCode, `Le fichier room-${safeCode}.json existe déjà sur Drive`);
+    }
+
+    const appProperties = buildAppProperties(room);
+    const body = JSON.stringify(room, null, 2);
+
+    const createRes = await drive.files.create({
+      requestBody: {
+        name: `room-${safeCode}.json`,
+        parents: [safeFolderId],
+        mimeType: 'application/json',
+        appProperties: {
+          roomCode: appProperties.roomCode,
+          status: appProperties.status,
+          lastActivityAt: appProperties.lastActivityAt,
+        },
+      },
+      media: {
+        mimeType: 'application/json',
+        body: Readable.from([body]),
+      },
+      fields: 'id, name, version, appProperties',
+    });
+
+    const fileId = createRes.data.id;
+    if (!fileId) {
+      throw new Error('Google Drive API n’a pas renvoyé d’identifiant de fichier à la création.');
+    }
+    this.fileIdByCode.set(safeCode, fileId);
+
+    let etag = extractEtag(createRes.headers, createRes.data.version);
+    if (!isStrongOrWeakEtag(etag)) {
+      const metaRes = await drive.files.get({ fileId, fields: 'id, version' });
+      etag = extractEtag(metaRes.headers, metaRes.data.version);
+    }
+
+    return {
+      data: room,
+      etag,
+      fileId,
+      appProperties,
+    };
+  }
+
+  async updateRoom(
+    code: string,
+    room: RoomData,
+    expectedEtag: string,
+    knownFileId?: string
+  ): Promise<StoredRoom> {
+    const safeCode = assertSafeRoomCode(code);
+    const { drive, folderId } = this.getActiveClient();
+
+    let fileId = knownFileId ?? this.fileIdByCode.get(safeCode) ?? null;
+    if (!fileId) {
+      const found = await this.findRoomFile(drive, folderId, safeCode);
+      if (!found) {
+        throw new Error(`Fichier room-${safeCode}.json introuvable sur Google Drive`);
+      }
+      fileId = found.id;
+    }
+
+    const appProperties = buildAppProperties(room);
+    const body = JSON.stringify(room, null, 2);
+
+    const customHeaders: Record<string, string> = {};
+    if (expectedEtag && isStrongOrWeakEtag(expectedEtag)) {
+      customHeaders['If-Match'] = expectedEtag;
+    }
+
+    try {
+      const updateRes = await drive.files.update(
+        {
+          fileId,
+          requestBody: {
+            appProperties: {
+              roomCode: appProperties.roomCode,
+              status: appProperties.status,
+              lastActivityAt: appProperties.lastActivityAt,
+            },
+          },
+          media: {
+            mimeType: 'application/json',
+            body: Readable.from([body]),
+          },
+          fields: 'id, name, version, appProperties',
+        },
+        {
+          headers: customHeaders,
+        }
+      );
+
+      let nextEtag = extractEtag(updateRes.headers, updateRes.data.version);
+      if (!isStrongOrWeakEtag(nextEtag)) {
+        const metaRes = await drive.files.get({ fileId, fields: 'id, version' });
+        nextEtag = extractEtag(metaRes.headers, metaRes.data.version);
+      }
+
+      return {
+        data: room,
+        etag: nextEtag,
+        fileId,
+        appProperties,
+      };
+    } catch (err) {
+      const status = getHttpStatus(err);
+      if (status === 412) {
+        throw new EtagConflictError(safeCode);
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Test complet de bout en bout sur GOOGLE_DRIVE_FOLDER_ID :
+   * création -> lecture -> mise à jour avec If-Match -> suppression.
+   */
+  async testRoundTrip(): Promise<DriveRoundTripResult> {
+    const { drive, folderId } = this.getActiveClient();
+    const safeFolderId = assertSafeDriveId(folderId);
+    const steps = {
+      create: false,
+      read: false,
+      updateWithEtag: false,
+      cleanup: false,
+    };
+
+    const probeName = `bingo-live-probe-${Date.now()}.json`;
+    let probeFileId: string | null = null;
+
+    try {
+      // 1. Création
+      const createRes = await drive.files.create({
+        requestBody: {
+          name: probeName,
+          parents: [safeFolderId],
+          mimeType: 'application/json',
+          appProperties: {
+            roomCode: 'PROBE0',
+            status: 'active',
+            lastActivityAt: new Date().toISOString(),
+          },
+        },
+        media: {
+          mimeType: 'application/json',
+          body: Readable.from([JSON.stringify({ probe: true, step: 1 })]),
+        },
+        fields: 'id, version',
+      });
+
+      probeFileId = createRes.data.id ?? null;
+      if (!probeFileId) {
+        throw new Error('Impossible de créer le fichier test sur Drive.');
+      }
+      steps.create = true;
+
+      // 2. Lecture + ETag
+      const [metaRes, mediaRes] = await Promise.all([
+        drive.files.get({ fileId: probeFileId, fields: 'id, version' }),
+        drive.files.get({ fileId: probeFileId, alt: 'media' }, { responseType: 'text' }),
+      ]);
+      const parsed = JSON.parse(
+        typeof mediaRes.data === 'string' ? mediaRes.data : JSON.stringify(mediaRes.data)
+      ) as { probe?: boolean };
+      if (!parsed.probe) {
+        throw new Error('Contenu relu invalide depuis Google Drive.');
+      }
+      const etag = extractEtag(metaRes.headers, metaRes.data.version);
+      steps.read = true;
+
+      // 3. Mise à jour avec If-Match
+      const headers: Record<string, string> = {};
+      if (isStrongOrWeakEtag(etag)) {
+        headers['If-Match'] = etag;
+      }
+      await drive.files.update(
+        {
+          fileId: probeFileId,
+          media: {
+            mimeType: 'application/json',
+            body: Readable.from([JSON.stringify({ probe: true, step: 2 })]),
+          },
+          fields: 'id, version',
+        },
+        { headers }
+      );
+      steps.updateWithEtag = true;
+
+      // 4. Nettoyage
+      await drive.files.delete({ fileId: probeFileId });
+      probeFileId = null;
+      steps.cleanup = true;
+
+      return {
+        ok: true,
+        steps,
+        message: 'Google Drive vérifié : création, lecture, mise à jour (If-Match) et nettoyage réussis.',
+      };
+    } catch (err) {
+      if (probeFileId) {
+        try {
+          await drive.files.delete({ fileId: probeFileId });
+          steps.cleanup = true;
+        } catch {
+          // ignore cleanup error
+        }
+      }
+      const message = err instanceof Error ? err.message : 'Erreur Google Drive inconnue';
+      return {
+        ok: false,
+        steps,
+        message,
+      };
+    }
+  }
+}
+
+/**
+ * Helpers dédiés au panneau de connexion propriétaire (validation du jeton Bearer côté serveur).
+ */
+export async function validateOwnerAccessToken(
+  accessToken: string
+): Promise<{ email: string | null; displayName: string | null }> {
+  const oauth2Client = new google.auth.OAuth2();
+  oauth2Client.setCredentials({ access_token: accessToken });
+  const drive = google.drive({ version: 'v3', auth: oauth2Client });
+  const about = await drive.about.get({ fields: 'user(emailAddress, displayName)' });
+  return {
+    email: about.data.user?.emailAddress ?? null,
+    displayName: about.data.user?.displayName ?? null,
+  };
+}
+
+export async function listOwnerDriveFolders(accessToken: string): Promise<DriveFolderItem[]> {
+  const oauth2Client = new google.auth.OAuth2();
+  oauth2Client.setCredentials({ access_token: accessToken });
+  const drive = google.drive({ version: 'v3', auth: oauth2Client });
+  const res = await drive.files.list({
+    q: "mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+    fields: 'files(id, name, modifiedTime)',
+    orderBy: 'modifiedTime desc',
+    pageSize: 30,
+    spaces: 'drive',
+  });
+  return (res.data.files ?? [])
+    .filter((f): f is { id: string; name: string; modifiedTime?: string | null } =>
+      Boolean(f.id && f.name)
+    )
+    .map((f) => ({
+      id: f.id,
+      name: f.name,
+      modifiedTime: f.modifiedTime ?? null,
+    }));
+}
+
+export async function createOwnerDriveFolder(
+  accessToken: string,
+  folderName: string
+): Promise<DriveFolderItem> {
+  const cleanName = folderName.trim().slice(0, 80);
+  if (cleanName.length < 1) {
+    throw new Error('Le nom du dossier ne peut pas être vide.');
+  }
+  const oauth2Client = new google.auth.OAuth2();
+  oauth2Client.setCredentials({ access_token: accessToken });
+  const drive = google.drive({ version: 'v3', auth: oauth2Client });
+  const res = await drive.files.create({
+    requestBody: {
+      name: cleanName,
+      mimeType: 'application/vnd.google-apps.folder',
+    },
+    fields: 'id, name, modifiedTime',
+  });
+  if (!res.data.id || !res.data.name) {
+    throw new Error('Impossible de créer le dossier sur Google Drive.');
+  }
+  return {
+    id: res.data.id,
+    name: res.data.name,
+    modifiedTime: res.data.modifiedTime ?? null,
+  };
+}
+
+export async function getOwnerDriveFolderMetadata(
+  accessToken: string,
+  folderId: string
+): Promise<DriveFolderItem> {
+  const safeId = assertSafeDriveId(folderId);
+  const oauth2Client = new google.auth.OAuth2();
+  oauth2Client.setCredentials({ access_token: accessToken });
+  const drive = google.drive({ version: 'v3', auth: oauth2Client });
+  const res = await drive.files.get({
+    fileId: safeId,
+    fields: 'id, name, mimeType, trashed, modifiedTime',
+  });
+  if (res.data.trashed || res.data.mimeType !== 'application/vnd.google-apps.folder') {
+    throw new Error('Le dossier sélectionné est introuvable ou dans la corbeille.');
+  }
+  return {
+    id: res.data.id!,
+    name: res.data.name ?? safeId,
+    modifiedTime: res.data.modifiedTime ?? null,
+  };
+}

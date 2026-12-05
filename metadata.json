@@ -1,0 +1,6 @@
+{
+  "name": "Bingo Live",
+  "description": "Application web mobile-first de bingo personnalisé en temps réel synchronisé via Socket.IO et persisté sur Google Drive.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
