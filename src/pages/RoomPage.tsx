@@ -104,10 +104,13 @@ export function RoomPage() {
   const locationState = (location.state as LocationState | null) ?? null;
 
   const roomCode = normalizeRoomCode(rawCode ?? '');
-  const adminKey = useMemo(
+  const urlAdminKey = useMemo(
     () => extractAdminKeyFromHash(location.hash) ?? locationState?.adminKey ?? null,
     [location.hash, locationState?.adminKey]
   );
+  // Jeton de session admin signé par le serveur (en mémoire uniquement, jamais en localStorage)
+  const [sessionAdminKey, setSessionAdminKey] = useState<string | null>(null);
+  const adminKey = urlAdminKey ?? sessionAdminKey;
 
   const {
     socket,
@@ -237,6 +240,7 @@ export function RoomPage() {
     setRoom(null);
     setSelf(null);
     setIsAdmin(false);
+    setSessionAdminKey(null);
     setAdminOpen(false);
     setCellEditMode(false);
     setEditingCell(null);
@@ -291,7 +295,7 @@ export function RoomPage() {
         code: roomCode,
         playerId: identity.playerId,
         playerSecret: identity.playerSecret,
-        adminKey: adminKey ?? undefined,
+        adminKey: urlAdminKey ?? undefined,
       },
       (inspectRes) => {
         if (cancelled) return;
@@ -303,6 +307,9 @@ export function RoomPage() {
 
         setRoom(inspectRes.room);
         setIsAdmin(inspectRes.isAdmin);
+        if (inspectRes.adminSessionToken) {
+          setSessionAdminKey(inspectRes.adminSessionToken);
+        }
 
         if (inspectRes.knownPlayer) {
           socket.emit(
@@ -311,7 +318,7 @@ export function RoomPage() {
               code: roomCode,
               playerId: identity.playerId,
               playerSecret: identity.playerSecret,
-              adminKey: adminKey ?? undefined,
+              adminKey: urlAdminKey ?? inspectRes.adminSessionToken ?? undefined,
             },
             (joinRes) => {
               if (cancelled) return;
@@ -328,6 +335,9 @@ export function RoomPage() {
               setRoom(joinRes.room);
               setSelf(joinRes.self);
               setIsAdmin(joinRes.isAdmin);
+              if (joinRes.adminSessionToken) {
+                setSessionAdminKey(joinRes.adminSessionToken);
+              }
               setPhase('playing');
             }
           );
@@ -340,7 +350,7 @@ export function RoomPage() {
     return () => {
       cancelled = true;
     };
-  }, [roomCode, socket, socketStatus, identity.playerId, identity.playerSecret, adminKey, phase]);
+  }, [roomCode, socket, socketStatus, identity.playerId, identity.playerSecret, urlAdminKey, phase]);
 
   // 2. Resynchronisation complète automatique après reconnexion ou reprise (resume Android)
   useEffect(() => {
@@ -360,6 +370,8 @@ export function RoomPage() {
           markResyncComplete();
           if (res.ok) {
             setRoom(res.room);
+            if (res.isAdmin) setIsAdmin(true);
+            if (res.adminSessionToken) setSessionAdminKey(res.adminSessionToken);
             const updatedSelf = res.room.players.find((p) => p.id === identity.playerId);
             if (updatedSelf) setSelf(updatedSelf);
             showToast('Grille resynchronisée');
@@ -382,7 +394,7 @@ export function RoomPage() {
           code: roomCode,
           playerId: identity.playerId,
           playerSecret: identity.playerSecret,
-          adminKey: adminKey ?? undefined,
+          adminKey: urlAdminKey ?? undefined,
         },
         (inspectRes) => {
           if (cancelled) return;
@@ -390,6 +402,9 @@ export function RoomPage() {
           if (inspectRes.ok) {
             setRoom(inspectRes.room);
             setIsAdmin(inspectRes.isAdmin);
+            if (inspectRes.adminSessionToken) {
+              setSessionAdminKey(inspectRes.adminSessionToken);
+            }
           }
         }
       );
@@ -407,7 +422,7 @@ export function RoomPage() {
     roomCode,
     identity.playerId,
     identity.playerSecret,
-    adminKey,
+    urlAdminKey,
     markResyncComplete,
     showToast,
   ]);
@@ -640,6 +655,9 @@ export function RoomPage() {
         setRoom(res.room);
         setSelf(res.self);
         setIsAdmin(res.isAdmin);
+        if (res.adminSessionToken) {
+          setSessionAdminKey(res.adminSessionToken);
+        }
         setPhase('playing');
       }
     );
@@ -736,17 +754,26 @@ export function RoomPage() {
     if (!adminKey || !room) return;
     setAdminBusy(true);
     setAdminError(null);
-    socket.emit('room:duplicate', { code: room.code, adminKey }, (res) => {
-      setAdminBusy(false);
-      if (!res.ok) {
-        setAdminError(res.error);
-        return;
+    socket.emit(
+      'room:duplicate',
+      {
+        code: room.code,
+        adminKey,
+        creatorPlayerId: identity.playerId,
+        creatorPlayerSecret: identity.playerSecret,
+      },
+      (res) => {
+        setAdminBusy(false);
+        if (!res.ok) {
+          setAdminError(res.error);
+          return;
+        }
+        setAdminOpen(false);
+        navigate(`/r/${res.code}#admin=${encodeURIComponent(res.adminKey)}`, {
+          state: { justCreated: true, adminKey: res.adminKey },
+        });
       }
-      setAdminOpen(false);
-      navigate(`/r/${res.code}#admin=${encodeURIComponent(res.adminKey)}`, {
-        state: { justCreated: true, adminKey: res.adminKey },
-      });
-    });
+    );
   };
 
   const handleAdminUpdateAccess = (opts: {
@@ -2413,7 +2440,8 @@ export function RoomPage() {
         code={room.code}
         title={room.title}
         hasPassword={room.hasPassword}
-        adminKey={isAdmin ? adminKey : null}
+        adminKey={isAdmin ? urlAdminKey : null}
+        rejoinedAsCreator={isAdmin && !urlAdminKey}
         onClose={() => setShareOpen(false)}
         onFeedback={(msg) => showToast(msg)}
       />

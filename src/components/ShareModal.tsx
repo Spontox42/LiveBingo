@@ -11,6 +11,7 @@ export interface ShareModalProps {
   title: string;
   hasPassword: boolean;
   adminKey: string | null;
+  rejoinedAsCreator?: boolean;
   onClose: () => void;
   onFeedback?: (message: string) => void;
 }
@@ -21,6 +22,7 @@ export function ShareModal({
   title,
   hasPassword,
   adminKey,
+  rejoinedAsCreator = false,
   onClose,
   onFeedback,
 }: ShareModalProps) {
@@ -218,7 +220,7 @@ export function ShareModal({
         </div>
 
         {/* Section séparée : lien admin privé uniquement pour le créateur */}
-        {adminPrivateUrl && (
+        {adminPrivateUrl ? (
           <div className="pt-4 border-t border-slate-100 space-y-2">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
               <KeyRound className="w-3.5 h-3.5 text-[#1D4ED8]" />
@@ -246,7 +248,16 @@ export function ShareModal({
               </button>
             </div>
           </div>
-        )}
+        ) : rejoinedAsCreator ? (
+          <div className="pt-4 border-t border-slate-100">
+            <p className="flex items-center gap-1.5 text-xs text-slate-600">
+              <KeyRound className="w-3.5 h-3.5 text-[#1D4ED8] shrink-0" />
+              <span>
+                Vous êtes reconnu automatiquement comme administrateur de cette salle sur cet appareil.
+              </span>
+            </p>
+          </div>
+        ) : null}
       </div>
     </div>
   );

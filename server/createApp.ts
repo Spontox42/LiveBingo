@@ -240,6 +240,70 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     }
   });
 
+  app.post('/api/rooms/admin', async (req: Request, res: Response) => {
+    const origin = req.headers.origin;
+    if (
+      origin &&
+      !isOriginAllowed(req, allowedOrigins, {
+        appUrl,
+        allowMissingOrigin: false,
+      })
+    ) {
+      res.status(403).json({ ok: false, error: 'Origine non autorisée.' });
+      return;
+    }
+
+    const decision = restLimiter.consume(`admin-rooms:${getClientIp(req)}`);
+    if (!decision.allowed) {
+      res.setHeader('Retry-After', String(Math.ceil(decision.retryAfterMs / 1000)));
+      res.status(429).json({
+        ok: false,
+        error: 'Trop de requêtes. Patientez quelques instants avant d’actualiser.',
+      });
+      return;
+    }
+
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      res.status(400).json({ ok: false, error: 'Identifiants appareil invalides.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const playerId = typeof body.playerId === 'string' ? body.playerId.trim() : '';
+    const playerSecret = typeof body.playerSecret === 'string' ? body.playerSecret : '';
+    const rawLimit = typeof body.limit === 'number' ? body.limit : 12;
+    const limit =
+      Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(20, Math.floor(rawLimit)) : 12;
+
+    if (playerId.length < 8 || playerId.length > 80 || playerSecret.length < 16 || playerSecret.length > 160) {
+      res.status(400).json({ ok: false, error: 'Identité d’appareil invalide.' });
+      return;
+    }
+
+    if (!options.store.isConfigured()) {
+      res.json({
+        ok: true,
+        configured: false,
+        rooms: [],
+      });
+      return;
+    }
+
+    try {
+      const rooms = await roomManager.listAdminRooms(playerId, playerSecret, limit);
+      res.json({
+        ok: true,
+        configured: true,
+        rooms,
+      });
+    } catch {
+      res.status(502).json({
+        ok: false,
+        error: 'Impossible de charger vos salles administrateur pour le moment.',
+      });
+    }
+  });
+
   app.get('/api/owner/drive/folders', async (req: Request, res: Response) => {
     const token = extractBearerToken(req);
     if (!token) {
@@ -791,6 +855,7 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
           room: refreshedRoom,
           self: refreshedSelf,
           isAdmin: result.isAdmin,
+          ...(result.adminSessionToken ? { adminSessionToken: result.adminSessionToken } : {}),
         });
       }
     });

@@ -94,6 +94,8 @@ import {
   generateRoomCode,
   hashPassword,
   hashToken,
+  mintCreatorAdminToken,
+  verifyCreatorAdminToken,
   verifyToken,
 } from './crypto.ts';
 import {
@@ -422,6 +424,14 @@ function normalizeRoomData(room: RoomData): RoomData {
     status,
     timer,
     description: typeof room.description === 'string' ? room.description : '',
+    creatorPlayerId:
+      typeof room.creatorPlayerId === 'string' && room.creatorPlayerId.trim().length > 0
+        ? room.creatorPlayerId.trim()
+        : null,
+    creatorSecretHash:
+      typeof room.creatorSecretHash === 'string' && room.creatorSecretHash.trim().length > 0
+        ? room.creatorSecretHash.trim()
+        : null,
     passwordHash: room.passwordHash ?? null,
     pool: Array.isArray(room.pool) ? room.pool : [],
     settings,
@@ -942,8 +952,116 @@ export class RoomManager {
       .slice(0, safeLimit);
   }
 
+  /**
+   * Liste les salles dont l'utilisateur est administrateur (créateur authentifié),
+   * en vérifiant systématiquement `creatorSecretHash` côté serveur avant de renvoyer chaque salle.
+   */
+  async listAdminRooms(
+    rawPlayerId: string,
+    rawPlayerSecret: string,
+    limit = 12
+  ): Promise<PublicRoomSummary[]> {
+    const idCheck = validatePlayerId(rawPlayerId);
+    const secretCheck = validatePlayerSecret(rawPlayerSecret);
+    if (!idCheck.ok || !secretCheck.ok) {
+      return [];
+    }
+    const safeLimit = Math.max(1, Math.min(20, Math.floor(limit)));
+    if (!this.store.isConfigured()) {
+      return [];
+    }
+
+    const playerId = idCheck.value;
+    const playerSecret = secretCheck.value;
+    const candidateCodes = new Set<string>();
+
+    // 1. Salles déjà en cache mémoire appartenant à ce créateur
+    for (const cached of this.cache.values()) {
+      if (cached.data.creatorPlayerId === playerId) {
+        candidateCodes.add(cached.data.code);
+      }
+    }
+
+    // 2. Index récent du store (utilise le même cache TTL de 20 s pour éviter les appels Drive superflus)
+    const nowMs = Date.now();
+    let indexEntries: RoomIndexEntry[];
+    if (
+      this.recentIndexCache &&
+      nowMs - this.recentIndexCache.fetchedAtMs < RECENT_INDEX_CACHE_TTL_MS
+    ) {
+      indexEntries = this.recentIndexCache.entries;
+    } else if (this.recentIndexInFlight) {
+      indexEntries = await this.recentIndexInFlight;
+    } else {
+      const task = this.store
+        .listRecentRooms(30)
+        .then((entries) => {
+          this.recentIndexCache = { fetchedAtMs: Date.now(), entries };
+          return entries;
+        })
+        .finally(() => {
+          this.recentIndexInFlight = null;
+        });
+      this.recentIndexInFlight = task;
+      indexEntries = await task;
+    }
+
+    for (const entry of indexEntries) {
+      if (entry.creatorPlayerId === playerId) {
+        candidateCodes.add(entry.code);
+      }
+    }
+
+    const verifiedSummaries: PublicRoomSummary[] = [];
+    for (const code of candidateCodes) {
+      try {
+        const loaded = await this.ensureLoaded(code);
+        if (!loaded) continue;
+        if (!this.isRoomCreator(loaded.data, playerId, playerSecret)) continue;
+        verifiedSummaries.push(this.toPublicRoomSummary(loaded.data));
+      } catch {
+        // Ignore une salle illisible sans bloquer le reste de la liste
+      }
+    }
+
+    const statusWeight = (summary: PublicRoomSummary): number => {
+      if (summary.onlineCount > 0 && summary.status !== 'finished') return 0;
+      if (summary.status === 'active') return 1;
+      if (summary.status === 'waiting') return 2;
+      if (summary.status === 'paused') return 3;
+      return 4;
+    };
+
+    return verifiedSummaries
+      .sort((a, b) => {
+        const wDiff = statusWeight(a) - statusWeight(b);
+        if (wDiff !== 0) return wDiff;
+        const tA = Date.parse(a.lastActivityAt) || 0;
+        const tB = Date.parse(b.lastActivityAt) || 0;
+        return tB - tA;
+      })
+      .slice(0, safeLimit);
+  }
+
+  private isRoomCreator(
+    room: RoomData,
+    playerId: string | undefined,
+    playerSecret: string | undefined
+  ): boolean {
+    if (!room.creatorPlayerId || !room.creatorSecretHash) return false;
+    if (typeof playerId !== 'string' || typeof playerSecret !== 'string') return false;
+    if (playerId.trim() !== room.creatorPlayerId) return false;
+    return verifyToken(playerSecret, room.creatorSecretHash);
+  }
+
+  private hasValidAdminCredential(adminKey: string | undefined, room: RoomData): boolean {
+    if (!adminKey || typeof adminKey !== 'string') return false;
+    if (verifyToken(adminKey, room.adminKeyHash)) return true;
+    return verifyCreatorAdminToken(adminKey, room.code, room.creatorPlayerId);
+  }
+
   private verifyAdmin(adminKey: string | undefined, room: RoomData): AckError | null {
-    if (!adminKey || !verifyToken(adminKey, room.adminKeyHash)) {
+    if (!this.hasValidAdminCredential(adminKey, room)) {
       return fail(
         'UNAUTHORIZED_ADMIN',
         'Action réservée à l’administrateur (clé admin manquante ou invalide).'
@@ -1106,6 +1224,17 @@ export class RoomManager {
     const adminKeyHash = hashToken(adminKey);
     const passwordHash = passwordCheck.value ? hashPassword(passwordCheck.value) : null;
 
+    let creatorPlayerId: string | null = null;
+    let creatorSecretHash: string | null = null;
+    if (payload.creatorPlayerId !== undefined || payload.creatorPlayerSecret !== undefined) {
+      const creatorIdCheck = validatePlayerId(payload.creatorPlayerId);
+      const creatorSecretCheck = validatePlayerSecret(payload.creatorPlayerSecret);
+      if (creatorIdCheck.ok && creatorSecretCheck.ok) {
+        creatorPlayerId = creatorIdCheck.value;
+        creatorSecretHash = hashToken(creatorSecretCheck.value);
+      }
+    }
+
     if (payload.initialStatus !== undefined && !isRoomStatus(payload.initialStatus)) {
       return fail('INVALID_PAYLOAD', 'État initial de partie invalide.');
     }
@@ -1133,6 +1262,8 @@ export class RoomManager {
         status: initialStatus,
         timer: createDefaultTimer(createdAt, initialStatus === 'active'),
         adminKeyHash,
+        creatorPlayerId,
+        creatorSecretHash,
         passwordHash,
         pool,
         currentRound: 1,
@@ -1211,10 +1342,13 @@ export class RoomManager {
           return fail('ROOM_NOT_FOUND', `La salle ${code} est introuvable.`);
         }
 
-        const isAdmin = Boolean(
-          typeof payload.adminKey === 'string' &&
-            verifyToken(payload.adminKey, cached.data.adminKeyHash)
-        );
+        const hasAdminKey = this.hasValidAdminCredential(payload.adminKey, cached.data);
+        const isCreator = this.isRoomCreator(cached.data, payload.playerId, payload.playerSecret);
+        const isAdmin = hasAdminKey || isCreator;
+        const adminSessionToken =
+          isCreator && cached.data.creatorPlayerId && !hasAdminKey
+            ? mintCreatorAdminToken(cached.data.code, cached.data.creatorPlayerId)
+            : undefined;
         const publicRoom = this.toPublicRoomState(cached.data);
         let knownPlayer: PublicPlayer | null = null;
         if (typeof payload.playerId === 'string' && typeof payload.playerSecret === 'string') {
@@ -1229,6 +1363,7 @@ export class RoomManager {
           room: publicRoom,
           knownPlayer,
           isAdmin,
+          ...(adminSessionToken ? { adminSessionToken } : {}),
         };
       } catch (err) {
         return this.mapStorageError(err);
@@ -1253,9 +1388,29 @@ export class RoomManager {
       const outcome = await this.mutateRoomWithRetry<{
         playerId: string;
         isAdmin: boolean;
+        adminSessionToken?: string;
       }>(code, (room) => {
         const now = nowIso();
-        const isAdmin = Boolean(payload.adminKey && verifyToken(payload.adminKey, room.adminKeyHash));
+        const hasPermanentAdminKey = Boolean(
+          payload.adminKey && verifyToken(payload.adminKey, room.adminKeyHash)
+        );
+        const hasAdminCredential = this.hasValidAdminCredential(payload.adminKey, room);
+        let isCreator = this.isRoomCreator(room, payload.playerId, payload.playerSecret);
+        let claimedLegacyCreator = false;
+
+        // Pour une salle héritée (créée avant l'ajout de creatorPlayerId), associe le créateur la première fois qu'il ouvre avec sa clé admin
+        if (hasPermanentAdminKey && !room.creatorPlayerId && !room.creatorSecretHash) {
+          room.creatorPlayerId = payload.playerId.trim();
+          room.creatorSecretHash = hashToken(payload.playerSecret);
+          isCreator = true;
+          claimedLegacyCreator = true;
+        }
+
+        const isAdmin = hasAdminCredential || isCreator;
+        const adminSessionToken =
+          isCreator && room.creatorPlayerId && !hasAdminCredential
+            ? mintCreatorAdminToken(room.code, room.creatorPlayerId)
+            : undefined;
         const existing = room.players.find((p) => p.id === payload.playerId);
 
         if (existing) {
@@ -1271,8 +1426,8 @@ export class RoomManager {
           existing.lastSeenAt = now;
           return {
             ok: true,
-            result: { playerId: existing.id, isAdmin },
-            shouldPersist: false,
+            result: { playerId: existing.id, isAdmin, adminSessionToken },
+            shouldPersist: claimedLegacyCreator,
           };
         }
 
@@ -1337,7 +1492,7 @@ export class RoomManager {
 
         return {
           ok: true,
-          result: { playerId: newPlayer.id, isAdmin },
+          result: { playerId: newPlayer.id, isAdmin, adminSessionToken },
           shouldPersist: true,
         };
       });
@@ -1354,6 +1509,9 @@ export class RoomManager {
         room: publicRoom,
         self,
         isAdmin: outcome.result.isAdmin,
+        ...(outcome.result.adminSessionToken
+          ? { adminSessionToken: outcome.result.adminSessionToken }
+          : {}),
       };
     });
   }
@@ -1675,7 +1833,9 @@ export class RoomManager {
           return fail('ROOM_NOT_ACTIVE', statusNotActiveMessage(room.status));
         }
 
-        const isAdmin = Boolean(payload.adminKey && verifyToken(payload.adminKey, room.adminKeyHash));
+        const isAdmin =
+          this.hasValidAdminCredential(payload.adminKey, room) ||
+          this.isRoomCreator(room, payload.playerId, payload.playerSecret);
         const caller = room.players.find((p) => p.id === payload.playerId);
 
         if (caller) {
@@ -1814,9 +1974,16 @@ export class RoomManager {
         }
         player.lastSeenAt = nowIso();
         cached.presenceDirty = true;
+        const isCreator = this.isRoomCreator(cached.data, payload.playerId, payload.playerSecret);
+        const adminSessionToken =
+          isCreator && cached.data.creatorPlayerId
+            ? mintCreatorAdminToken(cached.data.code, cached.data.creatorPlayerId)
+            : undefined;
         return {
           ok: true,
           room: this.toPublicRoomState(cached.data),
+          ...(isCreator ? { isAdmin: true } : {}),
+          ...(adminSessionToken ? { adminSessionToken } : {}),
         };
       } catch (err) {
         return this.mapStorageError(err);
@@ -2280,6 +2447,8 @@ export class RoomManager {
             maxPlayers: cached.data.settings.maxPlayers,
             cells: roundObj.cells.map((c) => ({ text: c.text, emoji: c.emoji })),
             pool: cached.data.pool ?? [],
+            creatorPlayerId: payload.creatorPlayerId,
+            creatorPlayerSecret: payload.creatorPlayerSecret,
           },
         };
       } catch (err) {

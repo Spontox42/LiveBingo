@@ -157,6 +157,10 @@ export interface RoomData {
   status: RoomStatus;
   timer?: RoomTimer;
   adminKeyHash: string;
+  /** Identifiant appareil du créateur (permet la reconnexion automatique en tant qu'admin) */
+  creatorPlayerId?: string | null;
+  /** Hash du secret appareil du créateur (jamais exposé au client) */
+  creatorSecretHash?: string | null;
   /** Hash du mot de passe facultatif de salle (null si aucun mot de passe) */
   passwordHash?: string | null;
   /** Réserve de propositions (>= nombre de cases pour tirage aléatoire / mélange) */
@@ -210,6 +214,7 @@ export interface DriveAppProperties {
   playerCount?: string;
   maxPlayers?: string;
   currentRound?: string;
+  creatorPlayerId?: string;
 }
 
 export interface ExportedGridJson {

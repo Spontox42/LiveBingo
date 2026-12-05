@@ -92,6 +92,7 @@ export interface RoomIndexEntry {
   playerCount?: number;
   maxPlayers?: number | null;
   currentRound?: number;
+  creatorPlayerId?: string;
 }
 
 export interface RoomStore {
@@ -145,5 +146,6 @@ export function buildAppProperties(room: RoomData): DriveAppProperties {
     playerCount: String(activePlayerCount),
     maxPlayers: room.settings?.maxPlayers != null ? String(room.settings.maxPlayers) : '',
     currentRound: String(Math.max(1, room.currentRound || 1)),
+    ...(room.creatorPlayerId ? { creatorPlayerId: truncateUtf8Bytes(room.creatorPlayerId, 80) } : {}),
   };
 }

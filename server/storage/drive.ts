@@ -414,6 +414,9 @@ export class DriveRoomStore implements RoomStore {
               ? { maxPlayers: appProperties.maxPlayers }
               : {}),
             ...(appProperties.currentRound ? { currentRound: appProperties.currentRound } : {}),
+            ...(appProperties.creatorPlayerId
+              ? { creatorPlayerId: appProperties.creatorPlayerId }
+              : {}),
           },
         },
         media: {
@@ -492,6 +495,9 @@ export class DriveRoomStore implements RoomStore {
                   ? { maxPlayers: appProperties.maxPlayers }
                   : {}),
                 ...(appProperties.currentRound ? { currentRound: appProperties.currentRound } : {}),
+                ...(appProperties.creatorPlayerId
+                  ? { creatorPlayerId: appProperties.creatorPlayerId }
+                  : {}),
               },
             },
             media: {
@@ -606,6 +612,8 @@ export class DriveRoomStore implements RoomStore {
             ? false
             : undefined;
 
+      const creatorPlayerId = file.appProperties?.creatorPlayerId?.trim() || undefined;
+
       entries.push({
         code,
         fileId: file.id,
@@ -617,6 +625,7 @@ export class DriveRoomStore implements RoomStore {
         playerCount,
         maxPlayers,
         currentRound,
+        creatorPlayerId,
       });
 
       if (entries.length >= safeLimit) break;

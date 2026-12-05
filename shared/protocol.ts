@@ -120,6 +120,9 @@ export interface RoomCreatePayload {
   password?: string | null;
   /** Optionnel : statut initial (défaut 'active') */
   initialStatus?: RoomStatus;
+  /** Optionnel : identité de l'appareil créateur pour reconnexion admin automatique */
+  creatorPlayerId?: string;
+  creatorPlayerSecret?: string;
 }
 
 export type RoomCreateAck = AckResponse<{
@@ -139,6 +142,8 @@ export type RoomInspectAck = AckResponse<{
   room: PublicRoomState;
   knownPlayer: PublicPlayer | null;
   isAdmin: boolean;
+  /** Jeton de session admin signé côté serveur (uniquement émis au créateur vérifié, jamais stocké en localStorage) */
+  adminSessionToken?: string;
 }>;
 
 export interface RoomJoinPayload {
@@ -155,6 +160,8 @@ export type RoomJoinAck = AckResponse<{
   room: PublicRoomState;
   self: PublicPlayer;
   isAdmin: boolean;
+  /** Jeton de session admin signé côté serveur (uniquement émis au créateur vérifié, jamais stocké en localStorage) */
+  adminSessionToken?: string;
 }>;
 
 export interface PlayerUpdatePayload {
@@ -217,6 +224,8 @@ export interface RoomResyncPayload {
 
 export type RoomResyncAck = AckResponse<{
   room: PublicRoomState;
+  isAdmin?: boolean;
+  adminSessionToken?: string;
 }>;
 
 // --- Actions Admin (Étapes 2 & 3 — toutes vérifiées côté serveur avec adminKey) ---
@@ -283,6 +292,8 @@ export interface AdminDuplicatePayload {
   code: string;
   adminKey: string;
   title?: string;
+  creatorPlayerId?: string;
+  creatorPlayerSecret?: string;
 }
 
 export type AdminDuplicateAck = AckResponse<{

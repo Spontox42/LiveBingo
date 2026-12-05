@@ -190,6 +190,7 @@ export class MemoryRoomStore implements RoomStore {
         playerCount: entry.data.players.filter((p) => !p.excluded).length,
         maxPlayers: entry.data.settings?.maxPlayers ?? null,
         currentRound: entry.data.currentRound,
+        creatorPlayerId: entry.data.creatorPlayerId ?? undefined,
       }));
   }
 

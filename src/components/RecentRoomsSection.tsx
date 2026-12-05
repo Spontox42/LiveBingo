@@ -22,6 +22,7 @@ interface RecentRoomsSectionProps {
   storageConfigured?: boolean;
   socketStatus: ConnectionState;
   serverConfigError: string | null;
+  adminRoomCodes?: ReadonlySet<string>;
 }
 
 interface DisplayRoomItem extends PublicRoomSummary {
@@ -80,6 +81,7 @@ export function RecentRoomsSection({
   storageConfigured,
   socketStatus,
   serverConfigError,
+  adminRoomCodes,
 }: RecentRoomsSectionProps) {
   const [serverRooms, setServerRooms] = useState<PublicRoomSummary[]>([]);
   const [localRooms, setLocalRooms] = useState<LocalRecentRoom[]>(() => loadLocalRecentRooms());
@@ -346,10 +348,16 @@ export function RecentRoomsSection({
                         </span>
                       )}
 
-                      {room.visitedOnDevice && (
-                        <span className="text-[10px] font-semibold text-[#1D4ED8] dark:text-blue-400">
-                          Visitée
+                      {adminRoomCodes?.has(room.code) ? (
+                        <span className="px-1.5 py-0.5 rounded bg-slate-900 text-white dark:bg-blue-600 text-[10px] font-semibold">
+                          Admin
                         </span>
+                      ) : (
+                        room.visitedOnDevice && (
+                          <span className="text-[10px] font-semibold text-[#1D4ED8] dark:text-blue-400">
+                            Visitée
+                          </span>
+                        )
                       )}
                     </div>
                   </div>

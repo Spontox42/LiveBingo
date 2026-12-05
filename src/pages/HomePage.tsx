@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ArrowRight, QrCode, Settings, ShieldCheck, X } from 'lucide-react';
 import { normalizeRoomCode, ROOM_CODE_LENGTH } from '../../shared/protocol.ts';
+import { AdminRoomsSection } from '../components/AdminRoomsSection.tsx';
 import { DeviceSettingsPanel } from '../components/DeviceSettingsPanel.tsx';
 import { DriveOwnerSetup, type ServerStorageStatus } from '../components/DriveOwnerSetup.tsx';
 import {
@@ -12,6 +13,7 @@ import { PWAInstallButton } from '../components/PWAInstallButton.tsx';
 import { RecentRoomsSection } from '../components/RecentRoomsSection.tsx';
 import { useSocketConnection } from '../hooks/useSocketConnection.ts';
 import { parseBingoLink } from '../lib/deepLinks.ts';
+import { getOrCreateDeviceIdentity } from '../lib/identity.ts';
 import { getServerUrl } from '../lib/urls.ts';
 import { platform } from '../platform/index.ts';
 
@@ -34,6 +36,7 @@ export function HomePage() {
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [adminRoomCodes, setAdminRoomCodes] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
     if (resyncRequestId > 0) {
@@ -104,6 +107,7 @@ export function HomePage() {
     setCreating(true);
     setCreateError(null);
 
+    const creatorIdentity = getOrCreateDeviceIdentity();
     socket.emit(
       'room:create',
       {
@@ -115,6 +119,8 @@ export function HomePage() {
         pool: values.pool,
         maxPlayers: values.maxPlayers,
         password: values.password,
+        creatorPlayerId: creatorIdentity.playerId,
+        creatorPlayerSecret: creatorIdentity.playerSecret,
       },
       (res) => {
         setCreating(false);
@@ -306,10 +312,18 @@ export function HomePage() {
               </form>
             </section>
 
+            <AdminRoomsSection
+              storageConfigured={storage?.configured}
+              socketStatus={socketStatus}
+              serverConfigError={serverConfigError}
+              onAdminCodesChange={setAdminRoomCodes}
+            />
+
             <RecentRoomsSection
               storageConfigured={storage?.configured}
               socketStatus={socketStatus}
               serverConfigError={serverConfigError}
+              adminRoomCodes={adminRoomCodes}
             />
           </div>
 

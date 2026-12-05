@@ -2232,12 +2232,175 @@ describe('Liste des parties en cours et récentes (GET /api/rooms/recent)', () =
       for (const room of body.rooms) {
         expect(room).not.toHaveProperty('adminKey');
         expect(room).not.toHaveProperty('adminKeyHash');
+        expect(room).not.toHaveProperty('creatorSecretHash');
         expect(room).not.toHaveProperty('passwordHash');
         expect(room).not.toHaveProperty('fileId');
         expect(room).not.toHaveProperty('players');
       }
     } finally {
       liveSocket?.disconnect();
+      await server.close();
+    }
+  });
+});
+
+describe('Reconnexion automatique admin créateur & liste Mes salles (POST /api/rooms/admin)', () => {
+  it('reconnecte automatiquement le créateur en tant qu’admin sans #admin, sécurise le jeton par salle et filtre /api/rooms/admin', async () => {
+    const store = new MemoryRoomStore();
+    const suggestMock = vi.fn(async ({ count }: { count: number }) =>
+      Array.from({ length: count }, (_, i) => ({ emoji: '✨', text: `Idée créateur ${i + 1}` }))
+    );
+    const server = createBingoServer({
+      store,
+      allowMissingOrigin: true,
+      allowedOrigins: 'https://localhost',
+      suggestCells: suggestMock,
+    });
+
+    await new Promise<void>((resolve) => server.httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.httpServer.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    let creatorSocket: TestSocket | null = null;
+    let otherSocket: TestSocket | null = null;
+    try {
+      const creatorId = 'creator-device-0001';
+      const creatorSecret = 'creator-device-secret-very-long-0001';
+      const otherId = 'other-device-0002';
+      const otherSecret = 'other-device-secret-very-long-0002';
+
+      // 1. Le créateur crée une salle A protégée par mot de passe ; un autre joueur crée une salle B
+      const roomA = await server.roomManager.createRoom({
+        title: 'Ma salle créateur',
+        size: 3,
+        cells: makeCells(9, 'Créateur'),
+        password: 'mot-de-passe-prive',
+        creatorPlayerId: creatorId,
+        creatorPlayerSecret: creatorSecret,
+      });
+      expect(roomA.ok).toBe(true);
+      if (!roomA.ok) return;
+
+      const roomB = await server.roomManager.createRoom({
+        title: 'Salle d’un autre joueur',
+        size: 3,
+        cells: makeCells(9, 'Autre'),
+        creatorPlayerId: otherId,
+        creatorPlayerSecret: otherSecret,
+      });
+      expect(roomB.ok).toBe(true);
+      if (!roomB.ok) return;
+
+      // 2. Le créateur inspecte et rejoint la salle A SANS adminKey et SANS mot de passe -> reconnu admin automatiquement
+      creatorSocket = await connectSocket(baseUrl);
+      const inspectAck = await creatorSocket.emitWithAck('room:inspect', {
+        code: roomA.code,
+        playerId: creatorId,
+        playerSecret: creatorSecret,
+      });
+      expect(inspectAck.ok).toBe(true);
+      if (!inspectAck.ok) return;
+      expect(inspectAck.isAdmin).toBe(true);
+      expect(inspectAck.adminSessionToken).toBeTruthy();
+
+      const joinAck = await creatorSocket.emitWithAck('room:join', {
+        code: roomA.code,
+        playerId: creatorId,
+        playerSecret: creatorSecret,
+        pseudo: 'Orga',
+        color: '#2563EB',
+      });
+      expect(joinAck.ok).toBe(true);
+      if (!joinAck.ok) return;
+      expect(joinAck.isAdmin).toBe(true);
+      const sessionToken = joinAck.adminSessionToken ?? inspectAck.adminSessionToken!;
+      expect(sessionToken).toBeTruthy();
+
+      // 3. Le jeton de session permet d'exécuter les actions admin Socket.IO et REST IA sur la salle A
+      const statusAck = await creatorSocket.emitWithAck('admin:update_status', {
+        code: roomA.code,
+        adminKey: sessionToken,
+        status: 'paused',
+      });
+      expect(statusAck.ok).toBe(true);
+      if (statusAck.ok) expect(statusAck.room.status).toBe('paused');
+
+      const aiRes = await fetch(`${baseUrl}/api/rooms/${roomA.code}/suggest-cells`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${sessionToken}`,
+        },
+        body: JSON.stringify({ theme: 'Soirée', tone: 'drôle', count: 2 }),
+      });
+      expect(aiRes.status).toBe(200);
+
+      // 4. Le jeton de la salle A est strictement refusé sur la salle B (scope salle + créateur)
+      const crossRoomAck = await creatorSocket.emitWithAck('admin:update_status', {
+        code: roomB.code,
+        adminKey: sessionToken,
+        status: 'paused',
+      });
+      expect(crossRoomAck.ok).toBe(false);
+      if (!crossRoomAck.ok) expect(crossRoomAck.code).toBe('UNAUTHORIZED_ADMIN');
+
+      // 5. Un autre joueur qui rejoint la salle A avec le mot de passe n'obtient PAS les droits admin
+      otherSocket = await connectSocket(baseUrl);
+      const otherJoin = await otherSocket.emitWithAck('room:join', {
+        code: roomA.code,
+        playerId: otherId,
+        playerSecret: otherSecret,
+        pseudo: 'Invité',
+        color: '#DC2626',
+        password: 'mot-de-passe-prive',
+      });
+      expect(otherJoin.ok).toBe(true);
+      if (!otherJoin.ok) return;
+      expect(otherJoin.isAdmin).toBe(false);
+      expect(otherJoin.adminSessionToken).toBeUndefined();
+
+      // 6. POST /api/rooms/admin : refuse mauvaise origine, vérifie playerSecret, et ne renvoie que les salles du créateur
+      const badOrigin = await fetch(`${baseUrl}/api/rooms/admin`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://evil.example',
+        },
+        body: JSON.stringify({ playerId: creatorId, playerSecret: creatorSecret }),
+      });
+      expect(badOrigin.status).toBe(403);
+
+      const wrongSecret = await fetch(`${baseUrl}/api/rooms/admin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          playerId: creatorId,
+          playerSecret: 'wrong-secret-trying-to-impersonate',
+        }),
+      });
+      expect(wrongSecret.status).toBe(200);
+      const wrongSecretBody = (await wrongSecret.json()) as { rooms: unknown[] };
+      expect(wrongSecretBody.rooms).toHaveLength(0);
+
+      const validAdminList = await fetch(`${baseUrl}/api/rooms/admin`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ playerId: creatorId, playerSecret: creatorSecret }),
+      });
+      expect(validAdminList.status).toBe(200);
+      const adminBody = (await validAdminList.json()) as {
+        ok: boolean;
+        rooms: Array<Record<string, unknown>>;
+      };
+      expect(adminBody.ok).toBe(true);
+      expect(adminBody.rooms.map((r) => r.code)).toEqual([roomA.code]);
+      expect(adminBody.rooms[0]).not.toHaveProperty('adminKey');
+      expect(adminBody.rooms[0]).not.toHaveProperty('adminKeyHash');
+      expect(adminBody.rooms[0]).not.toHaveProperty('creatorSecretHash');
+      expect(adminBody.rooms[0]).not.toHaveProperty('passwordHash');
+    } finally {
+      creatorSocket?.disconnect();
+      otherSocket?.disconnect();
       await server.close();
     }
   });
