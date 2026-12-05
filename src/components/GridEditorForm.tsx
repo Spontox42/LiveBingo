@@ -25,12 +25,14 @@ import {
   DESCRIPTION_MAX_LENGTH,
   getCenterCellIndex,
   MAX_MAX_PLAYERS,
+  MAX_POOL_ITEMS,
   MIN_MAX_PLAYERS,
   ROOM_PASSWORD_MAX_LENGTH,
   TITLE_MAX_LENGTH,
   VALID_GRID_SIZES,
 } from '../../shared/protocol.ts';
 import type { GridProposal, GridSize } from '../../shared/types.ts';
+import { AiProposalModal, type AiApplyMode } from './AiProposalModal.tsx';
 
 export const SAMPLE_GRID_TITLE = 'Bingo de la soirée';
 export const SAMPLE_GRID_DESCRIPTION =
@@ -92,6 +94,9 @@ export interface GridEditorFormProps {
   claimedCellIndices?: Set<number>;
   /** En mode édition, taille actuelle sur le serveur pour prévenir d'une nouvelle manche */
   currentServerSize?: GridSize;
+  /** En mode édition admin, code de la salle et clé admin pour l'assistant Gemini */
+  roomCode?: string;
+  adminKey?: string;
   busy?: boolean;
   disabled?: boolean;
   error?: string | null;
@@ -120,6 +125,8 @@ export function GridEditorForm({
   initialMaxPlayers = null,
   claimedCellIndices,
   currentServerSize,
+  roomCode,
+  adminKey,
   busy = false,
   disabled = false,
   error = null,
@@ -151,6 +158,7 @@ export function GridEditorForm({
 
   const [listPanelOpen, setListPanelOpen] = useState(false);
   const [listText, setListText] = useState('');
+  const [aiModalOpen, setAiModalOpen] = useState(false);
   const [emojiPickerIndex, setEmojiPickerIndex] = useState<number | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [infoNote, setInfoNote] = useState<string | null>(null);
@@ -162,6 +170,10 @@ export function GridEditorForm({
   const totalCells = size * size;
   const neededNonCenter = totalCells - (centerIdx !== null ? 1 : 0);
   const filledCount = cells.filter((c) => c.text.trim().length > 0).length;
+  const emptyNonCenterCount = cells.filter(
+    (c, idx) => idx !== centerIdx && c.text.trim().length === 0
+  ).length;
+  const canUseAiProposals = mode === 'edit' && Boolean(roomCode) && Boolean(adminKey);
 
   const handleSizeChange = (nextSize: GridSize) => {
     if (nextSize === size) return;
@@ -316,6 +328,102 @@ export function GridEditorForm({
     }
   };
 
+  const mergeUniqueIntoPool = (basePool: GridProposal[], additions: GridProposal[]): GridProposal[] => {
+    const seen = new Set(basePool.map((p) => p.text.trim().toLowerCase()));
+    const merged = [...basePool];
+    for (const item of additions) {
+      const cleanText = item.text.trim().slice(0, CELL_TEXT_MAX_LENGTH);
+      if (!cleanText) continue;
+      const key = cleanText.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push({
+        text: cleanText,
+        emoji: (item.emoji ?? '').trim().slice(0, CELL_EMOJI_MAX_LENGTH),
+      });
+      if (merged.length >= MAX_POOL_ITEMS) break;
+    }
+    return merged;
+  };
+
+  const handleApplyAiProposals = (selected: GridProposal[], applyMode: AiApplyMode) => {
+    if (selected.length === 0) return;
+
+    const sanitized = selected.map((item) => ({
+      text: item.text.trim().slice(0, CELL_TEXT_MAX_LENGTH),
+      emoji: (item.emoji ?? '').trim().slice(0, CELL_EMOJI_MAX_LENGTH),
+    }));
+
+    if (applyMode === 'append_pool') {
+      const nextPool = mergeUniqueIntoPool(pool, sanitized);
+      const addedPool = nextPool.length - pool.length;
+      setPool(nextPool);
+      setLocalError(null);
+      setInfoNote(
+        addedPool > 0
+          ? `${addedPool} ${addedPool > 1 ? 'propositions ajoutées' : 'proposition ajoutée'} à la réserve.`
+          : 'Toutes les propositions sélectionnées étaient déjà dans la réserve.'
+      );
+      return;
+    }
+
+    if (applyMode === 'replace_grid') {
+      let cursor = 0;
+      const nextCells = cells.map((cell, idx) => {
+        if (idx === centerIdx) return cell;
+        if (cursor < sanitized.length) {
+          const picked = sanitized[cursor];
+          cursor += 1;
+          return picked;
+        }
+        return cell;
+      });
+      const overflow = sanitized.slice(cursor);
+      const nextPool = mergeUniqueIntoPool(pool, sanitized);
+      setCells(nextCells);
+      setPool(nextPool);
+      setLocalError(null);
+      setInfoNote(
+        overflow.length > 0
+          ? `${cursor} cases remplacées dans la grille et ${overflow.length} placées en réserve.`
+          : `${cursor} ${cursor > 1 ? 'cases remplacées' : 'case remplacée'} dans la grille.`
+      );
+      return;
+    }
+
+    // Mode par défaut : compléter les cases vides puis placer le surplus en réserve
+    let cursor = 0;
+    const nextCells = cells.map((cell, idx) => {
+      if (idx === centerIdx || cell.text.trim().length > 0) return cell;
+      if (cursor < sanitized.length) {
+        const picked = sanitized[cursor];
+        cursor += 1;
+        return picked;
+      }
+      return cell;
+    });
+    const overflow = sanitized.slice(cursor);
+    const nextPool = overflow.length > 0 ? mergeUniqueIntoPool(pool, overflow) : pool;
+    setCells(nextCells);
+    if (overflow.length > 0) {
+      setPool(nextPool);
+    }
+    setLocalError(null);
+    if (cursor > 0 && overflow.length > 0) {
+      setInfoNote(
+        `${cursor} ${cursor > 1 ? 'cases complétées' : 'case complétée'} dans la grille et ${overflow.length} ajoutées à la réserve.`
+      );
+    } else if (cursor > 0) {
+      setInfoNote(
+        `${cursor} ${cursor > 1 ? 'cases complétées' : 'case complétée'} dans la grille.`
+      );
+    } else {
+      setInfoNote(
+        `Aucune case vide : ${overflow.length} ${overflow.length > 1 ? 'propositions ajoutées' : 'proposition ajoutée'} à la réserve.`
+      );
+    }
+  };
+
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     const cleanTitle = title.trim();
@@ -367,6 +475,7 @@ export function GridEditorForm({
   const willStartNewRound = mode === 'edit' && currentServerSize !== undefined && size !== currentServerSize;
 
   return (
+    <>
     <form onSubmit={handleSubmit} className="space-y-5">
       {/* Titre & Description */}
       <div className="space-y-3.5">
@@ -520,6 +629,17 @@ export function GridEditorForm({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            {canUseAiProposals && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setAiModalOpen(true)}
+                className="min-h-[38px] px-3 rounded-lg border border-blue-200 bg-blue-50 text-xs font-semibold text-[#1D4ED8] hover:bg-blue-100 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Proposer des cases
+              </button>
+            )}
             {mode === 'create' && (
               <button
                 type="button"
@@ -738,5 +858,22 @@ export function GridEditorForm({
         </button>
       </div>
     </form>
+
+    {canUseAiProposals && roomCode && adminKey && (
+      <AiProposalModal
+        open={aiModalOpen}
+        roomCode={roomCode}
+        adminKey={adminKey}
+        defaultTheme={title}
+        emptyCellCount={emptyNonCenterCount}
+        existingTexts={[
+          ...cells.filter((_, idx) => idx !== centerIdx).map((c) => c.text),
+          ...pool.map((p) => p.text),
+        ]}
+        onClose={() => setAiModalOpen(false)}
+        onAddProposals={handleApplyAiProposals}
+      />
+    )}
+    </>
   );
 }

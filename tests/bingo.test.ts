@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { io as createClient, type Socket } from 'socket.io-client';
 import {
   createExportedGridJson,
@@ -26,13 +26,19 @@ import {
   type RoomRound,
   type RoomSettings,
 } from '../shared/types.ts';
+import { parseBingoLink, sanitizePublicShareUrl } from '../src/lib/deepLinks.ts';
 import { buildHistoryCsv } from '../src/lib/exportUtils.ts';
+import {
+  ConnectionLifecycleMachine,
+  DEFAULT_PAUSE_GRACE_MS,
+} from '../src/lib/lifecycleMachine.ts';
 import {
   DEFAULT_DEVICE_PREFERENCES,
   getPlayerInitials,
   getTextSizeMultiplier,
 } from '../src/lib/preferences.ts';
 import { createBingoServer, type BingoServerInstance } from '../server/createApp.ts';
+import { parseAndSanitizeProposals } from '../server/gemini.ts';
 import { executeWithBackoff, isRetryableDriveError } from '../server/rateLimiter.ts';
 import {
   buildFindRoomByAppPropertiesQuery,
@@ -1783,6 +1789,340 @@ describe('Bingo Live — Étape 6 : Durcissement & sécurité', () => {
       expect(store.permanentlyDeletedRoomCodes).toContain('OLD002');
     } finally {
       sock.disconnect();
+      await server.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Étape 7 : Application Android (Capacitor) — Analyse des liens profonds / QR
+// et machine d'état pause / resume (grâce 30 s, déconnexion, reconnexion, resync)
+// ---------------------------------------------------------------------------
+
+describe('Bingo Live — Étape 7 : Liens profonds, QR codes & cycle de vie pause/resume', () => {
+  it('analyse correctement un code seul, une URL complète (avec sous-chemin), le schéma bingolive://, le mode TV et le fragment #admin', () => {
+    // 1. Code simple à 6 caractères (majuscules, minuscules, tirets/espaces)
+    expect(parseBingoLink('A7K9P2')).toEqual({
+      code: 'A7K9P2',
+      adminKey: null,
+      isTv: false,
+      targetPath: '/r/A7K9P2',
+    });
+    expect(parseBingoLink('  a7k-9p2  ')).toEqual({
+      code: 'A7K9P2',
+      adminKey: null,
+      isTv: false,
+      targetPath: '/r/A7K9P2',
+    });
+
+    // 2. URL HTTPS complète (racine et GitHub Pages) avec et sans fragment #admin
+    expect(parseBingoLink('https://mon-user.github.io/bingo-live/r/B8M3Q4')).toEqual({
+      code: 'B8M3Q4',
+      adminKey: null,
+      isTv: false,
+      targetPath: '/r/B8M3Q4',
+    });
+    expect(
+      parseBingoLink('https://mon-user.github.io/bingo-live/r/B8M3Q4#admin=AdminKey_2026-Secret')
+    ).toEqual({
+      code: 'B8M3Q4',
+      adminKey: 'AdminKey_2026-Secret',
+      isTv: false,
+      targetPath: '/r/B8M3Q4#admin=AdminKey_2026-Secret',
+    });
+
+    // 3. Schéma personnalisé bingolive://r/{code}[#admin={clé}]
+    expect(parseBingoLink('bingolive://r/C4N7X9')).toEqual({
+      code: 'C4N7X9',
+      adminKey: null,
+      isTv: false,
+      targetPath: '/r/C4N7X9',
+    });
+    expect(parseBingoLink('bingolive://r/C4N7X9#admin=CleAdmin_987654321')).toEqual({
+      code: 'C4N7X9',
+      adminKey: 'CleAdmin_987654321',
+      isTv: false,
+      targetPath: '/r/C4N7X9#admin=CleAdmin_987654321',
+    });
+    expect(parseBingoLink('bingolive:///r/C4N7X9#admin=CleAdmin_987654321')).toEqual({
+      code: 'C4N7X9',
+      adminKey: 'CleAdmin_987654321',
+      isTv: false,
+      targetPath: '/r/C4N7X9#admin=CleAdmin_987654321',
+    });
+
+    // 4. Lien mode TV (ignore un éventuel #admin)
+    expect(parseBingoLink('https://bingo.example.com/r/D2P5V8/tv#admin=IgnoredKey123')).toEqual({
+      code: 'D2P5V8',
+      adminKey: null,
+      isTv: true,
+      targetPath: '/r/D2P5V8/tv',
+    });
+
+    // 5. Rejet des entrées invalides ou schémas dangereux
+    expect(parseBingoLink('')).toBeNull();
+    expect(parseBingoLink('12345')).toBeNull();
+    expect(parseBingoLink('1234567')).toBeNull();
+    expect(parseBingoLink('javascript:alert(1)')).toBeNull();
+    expect(parseBingoLink('ftp://bingo.example.com/r/A7K9P2')).toBeNull();
+    expect(parseBingoLink('https://bingo.example.com/autre/A7K9P2')).toBeNull();
+
+    // 6. sanitizePublicShareUrl : toujours URL web (jamais bingolive://) et sans #admin
+    expect(
+      sanitizePublicShareUrl('https://mon-user.github.io/bingo-live/r/A7K9P2#admin=Secret1234')
+    ).toBe('https://mon-user.github.io/bingo-live/r/A7K9P2');
+    expect(() => sanitizePublicShareUrl('bingolive://r/A7K9P2')).toThrow();
+  });
+
+  it('machine d’état pause/resume : conserve la connexion 30 s, déconnecte ensuite, reconnecte au retour et verrouille les clics jusqu’à resynchronisation', () => {
+    vi.useFakeTimers();
+    try {
+      let connected = true;
+      const connectSpy = vi.fn(() => {
+        connected = true;
+      });
+      const disconnectSpy = vi.fn(() => {
+        connected = false;
+      });
+      const resyncSpy = vi.fn();
+
+      const machine = new ConnectionLifecycleMachine(
+        {
+          isConnected: () => connected,
+          connect: connectSpy,
+          disconnect: disconnectSpy,
+          requestResync: resyncSpy,
+        },
+        DEFAULT_PAUSE_GRACE_MS
+      );
+
+      // État initial actif : clics autorisés
+      expect(machine.getSnapshot().phase).toBe('active');
+      expect(machine.areInteractionsBlocked()).toBe(false);
+      expect(machine.isForegroundOrRecentBackground()).toBe(true);
+
+      // Scénario 1 : pause courte (20 s < 30 s) -> ne déconnecte pas, puis resume verrouille les clics jusqu'au resync
+      machine.onPause();
+      expect(machine.getSnapshot().phase).toBe('paused_grace');
+      expect(machine.isForegroundOrRecentBackground()).toBe(true);
+
+      vi.advanceTimersByTime(20_000);
+      expect(disconnectSpy).not.toHaveBeenCalled();
+      expect(connected).toBe(true);
+
+      machine.onResume();
+      expect(machine.getSnapshot().phase).toBe('resuming');
+      expect(machine.areInteractionsBlocked()).toBe(true);
+      expect(connectSpy).not.toHaveBeenCalled(); // déjà connecté
+      expect(resyncSpy).toHaveBeenCalledTimes(1);
+
+      // Fin de resynchronisation -> clics réactivés
+      machine.onResyncComplete();
+      expect(machine.getSnapshot().phase).toBe('active');
+      expect(machine.areInteractionsBlocked()).toBe(false);
+
+      // Scénario 2 : pause longue (>= 30 s) -> déconnecte proprement à 30 s
+      machine.onPause();
+      vi.advanceTimersByTime(29_999);
+      expect(disconnectSpy).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(1);
+      expect(disconnectSpy).toHaveBeenCalledTimes(1);
+      expect(connected).toBe(false);
+      expect(machine.getSnapshot().phase).toBe('paused_disconnected');
+      expect(machine.areInteractionsBlocked()).toBe(true);
+      expect(machine.isForegroundOrRecentBackground()).toBe(false);
+
+      // Resume après déconnexion -> reconnecte, garde les clics bloqués tant que resync non terminé
+      connectSpy.mockImplementationOnce(() => {
+        // Simule une reconnexion asynchrone
+      });
+      machine.onResume();
+      expect(connectSpy).toHaveBeenCalledTimes(1);
+      expect(machine.getSnapshot().phase).toBe('resuming');
+      expect(machine.areInteractionsBlocked()).toBe(true);
+      expect(resyncSpy).toHaveBeenCalledTimes(1); // attend la reconnexion socket
+
+      // Socket reconnecté -> déclenche room:resync mais clics toujours bloqués
+      connected = true;
+      machine.onSocketConnected();
+      expect(resyncSpy).toHaveBeenCalledTimes(2);
+      expect(machine.areInteractionsBlocked()).toBe(true);
+
+      // Réponse de room:resync reçue -> clics de nouveau actifs
+      machine.onResyncComplete();
+      expect(machine.getSnapshot().phase).toBe('active');
+      expect(machine.areInteractionsBlocked()).toBe(false);
+
+      machine.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('Propositions de cases IA (Gemini serveur + quota par salle)', () => {
+  it('parse, assainit, déduplique et limite les propositions JSON structurées', () => {
+    const raw = JSON.stringify({
+      proposals: [
+        { emoji: '🎉', text: 'Toast improvisé' },
+        { emoji: '🎉', text: 'toast improvise' }, // doublon insensible accents/casse
+        { emoji: '☕', text: 'Café renversé' }, // déjà présent dans la grille
+        { emoji: '⚡', text: '  Réunion qui\u0000 déborde de 15 min  ' },
+        { emoji: '😂', text: 'Blague validée par personne' },
+      ],
+    });
+
+    const parsed = parseAndSanitizeProposals(raw, 2, ['Cafe renverse']);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]).toEqual({ emoji: '🎉', text: 'Toast improvisé' });
+    expect(parsed[1]).toEqual({ emoji: '⚡', text: 'Réunion qui déborde de 15 min' });
+  });
+
+  it('vérifie la clé admin, valide les entrées et limite les appels IA par salle', async () => {
+    const store = new MemoryRoomStore();
+    const suggestMock = vi.fn(async (input: { theme: string; tone: string; count: number }) =>
+      Array.from({ length: input.count }, (_, idx) => ({
+        emoji: '✨',
+        text: `${input.theme} (${input.tone}) #${idx + 1}`,
+      }))
+    );
+
+    const server = createBingoServer({
+      store,
+      allowMissingOrigin: true,
+      aiRoomQuota: { maxRequests: 2, windowMs: 60_000 },
+      suggestCells: suggestMock,
+    });
+
+    await new Promise<void>((resolve) => server.httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.httpServer.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    try {
+      const roomA = await server.roomManager.createRoom({
+        title: 'Salle A',
+        size: 3,
+        cells: Array.from({ length: 9 }, (_, i) => ({ text: `Case A${i + 1}`, emoji: '' })),
+      });
+      const roomB = await server.roomManager.createRoom({
+        title: 'Salle B',
+        size: 3,
+        cells: Array.from({ length: 9 }, (_, i) => ({ text: `Case B${i + 1}`, emoji: '' })),
+      });
+      expect(roomA.ok).toBe(true);
+      expect(roomB.ok).toBe(true);
+      if (!roomA.ok || !roomB.ok) return;
+
+      // 1. Sans clé admin -> 401
+      const noAuth = await fetch(`${baseUrl}/api/rooms/${roomA.code}/suggest-cells`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ theme: 'Soirée', tone: 'drôle', count: 3 }),
+      });
+      expect(noAuth.status).toBe(401);
+
+      // 2. Mauvaise clé admin -> 403 et ne consomme PAS le quota de la salle
+      const wrongAuth = await fetch(`${baseUrl}/api/rooms/${roomA.code}/suggest-cells`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${roomB.adminKey}`,
+        },
+        body: JSON.stringify({ theme: 'Soirée', tone: 'drôle', count: 3 }),
+      });
+      expect(wrongAuth.status).toBe(403);
+
+      // 3. Entrée invalide -> 400
+      const invalidCount = await fetch(`${baseUrl}/api/rooms/${roomA.code}/suggest-cells`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${roomA.adminKey}`,
+        },
+        body: JSON.stringify({ theme: 'Soirée', tone: 'drôle', count: 99 }),
+      });
+      expect(invalidCount.status).toBe(400);
+
+      // 4. Appel 1 et 2 sur salle A -> 200 avec propositions structurées et quota décroissant
+      const ok1 = await fetch(`${baseUrl}/api/rooms/${roomA.code}/suggest-cells`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${roomA.adminKey}`,
+        },
+        body: JSON.stringify({ theme: 'Mariage', tone: 'festif', count: 3 }),
+      });
+      expect(ok1.status).toBe(200);
+      const body1 = (await ok1.json()) as {
+        ok: boolean;
+        proposals: Array<{ emoji: string; text: string }>;
+        quota: { used: number; limit: number; remaining: number };
+      };
+      expect(body1.ok).toBe(true);
+      expect(body1.proposals).toHaveLength(3);
+      expect(body1.quota.used).toBe(1);
+      expect(body1.quota.limit).toBe(2);
+      expect(body1.quota.remaining).toBe(1);
+
+      const ok2 = await fetch(`${baseUrl}/api/rooms/${roomA.code}/suggest-cells`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${roomA.adminKey}`,
+        },
+        body: JSON.stringify({ theme: 'Mariage', tone: 'drôle', count: 2 }),
+      });
+      expect(ok2.status).toBe(200);
+      const body2 = (await ok2.json()) as { quota: { remaining: number } };
+      expect(body2.quota.remaining).toBe(0);
+
+      // 5. Appel 3 sur salle A -> 429 quota atteint avec message clair
+      const blocked = await fetch(`${baseUrl}/api/rooms/${roomA.code}/suggest-cells`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${roomA.adminKey}`,
+        },
+        body: JSON.stringify({ theme: 'Mariage', tone: 'absurde', count: 2 }),
+      });
+      expect(blocked.status).toBe(429);
+      const blockedBody = (await blocked.json()) as {
+        ok: boolean;
+        code: string;
+        error: string;
+        quota: { remaining: number; limit: number };
+      };
+      expect(blockedBody.ok).toBe(false);
+      expect(blockedBody.code).toBe('AI_ROOM_QUOTA_EXCEEDED');
+      expect(blockedBody.error).toContain('Quota');
+      expect(blockedBody.quota.remaining).toBe(0);
+
+      // 6. La salle B conserve son propre quota intact
+      const okRoomB = await fetch(`${baseUrl}/api/rooms/${roomB.code}/suggest-cells`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${roomB.adminKey}`,
+        },
+        body: JSON.stringify({ theme: 'Road trip', tone: 'familial', count: 2 }),
+      });
+      expect(okRoomB.status).toBe(200);
+      expect(suggestMock).toHaveBeenCalledTimes(3);
+
+      // 7. Vérifie qu'aucun fichier client n'importe @google/genai ni ne référence GEMINI_API_KEY
+      const srcDir = path.resolve(process.cwd(), 'src');
+      const walk = (dir: string): string[] =>
+        fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+          const full = path.join(dir, entry.name);
+          return entry.isDirectory() ? walk(full) : [full];
+        });
+      for (const file of walk(srcDir)) {
+        const content = fs.readFileSync(file, 'utf8');
+        expect(content).not.toContain('@google/genai');
+        expect(content).not.toContain('GEMINI_API_KEY');
+      }
+    } finally {
       await server.close();
     }
   });

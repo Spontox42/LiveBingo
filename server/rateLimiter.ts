@@ -57,6 +57,29 @@ export class SlidingWindowRateLimiter {
     };
   }
 
+  inspect(key: string, nowMs = Date.now()): {
+    used: number;
+    limit: number;
+    remaining: number;
+    retryAfterMs: number;
+  } {
+    const cutoff = nowMs - this.windowMs;
+    const existing = this.buckets.get(key);
+    const active = existing ? existing.filter((ts) => ts > cutoff) : [];
+    const used = active.length;
+    const remaining = Math.max(0, this.maxRequests - used);
+    const retryAfterMs =
+      remaining === 0 && active[0] !== undefined
+        ? Math.max(1, active[0] + this.windowMs - nowMs)
+        : 0;
+    return {
+      used,
+      limit: this.maxRequests,
+      remaining,
+      retryAfterMs,
+    };
+  }
+
   deleteKey(key: string): void {
     this.buckets.delete(key);
   }

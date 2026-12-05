@@ -828,6 +828,36 @@ export class RoomManager {
     return null;
   }
 
+  async verifyRoomAdmin(
+    rawCode: string,
+    rawAdminKey: string | undefined
+  ): Promise<{ ok: true; code: string } | AckError> {
+    const code = normalizeRoomCode(typeof rawCode === 'string' ? rawCode : '');
+    if (!code || code.length !== 6) {
+      return fail('INVALID_PAYLOAD', 'Code de salle invalide.');
+    }
+    if (!this.store.isConfigured()) {
+      return fail(
+        'STORAGE_NOT_CONFIGURED',
+        'Google Drive n’est pas encore connecté. Configurez le stockage Drive avant de jouer.'
+      );
+    }
+    let cached: CachedRoom | null;
+    try {
+      cached = await this.ensureLoaded(code);
+    } catch (err) {
+      return this.mapStorageError(err);
+    }
+    if (!cached) {
+      return fail('ROOM_NOT_FOUND', `Aucune salle trouvée pour le code ${code}.`);
+    }
+    const authErr = this.verifyAdmin(rawAdminKey, cached.data);
+    if (authErr) {
+      return authErr;
+    }
+    return { ok: true, code };
+  }
+
   private async mutateRoomWithRetry<TResult>(
     code: string,
     mutate: (room: RoomData) => { ok: true; result: TResult; shouldPersist?: boolean } | AckError

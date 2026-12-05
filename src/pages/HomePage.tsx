@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ArrowRight, Settings, ShieldCheck, X } from 'lucide-react';
+import { ArrowRight, QrCode, Settings, ShieldCheck, X } from 'lucide-react';
 import { normalizeRoomCode, ROOM_CODE_LENGTH } from '../../shared/protocol.ts';
 import { DeviceSettingsPanel } from '../components/DeviceSettingsPanel.tsx';
 import { DriveOwnerSetup, type ServerStorageStatus } from '../components/DriveOwnerSetup.tsx';
@@ -10,23 +10,41 @@ import {
 } from '../components/GridEditorForm.tsx';
 import { PWAInstallButton } from '../components/PWAInstallButton.tsx';
 import { useSocketConnection } from '../hooks/useSocketConnection.ts';
+import { parseBingoLink } from '../lib/deepLinks.ts';
 import { getServerUrl } from '../lib/urls.ts';
+import { platform } from '../platform/index.ts';
 
 export function HomePage() {
   const navigate = useNavigate();
-  const { socket, status: socketStatus, connectionError } = useSocketConnection();
+  const {
+    socket,
+    status: socketStatus,
+    connectionError,
+    serverConfigError,
+    resyncRequestId,
+    markResyncComplete,
+  } = useSocketConnection();
 
   const [storage, setStorage] = useState<ServerStorageStatus | null>(null);
   const [joinCode, setJoinCode] = useState('');
   const [joinError, setJoinError] = useState<string | null>(null);
+  const [scanningQr, setScanningQr] = useState(false);
 
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
   useEffect(() => {
+    if (resyncRequestId > 0) {
+      markResyncComplete();
+    }
+  }, [resyncRequestId, markResyncComplete]);
+
+  useEffect(() => {
+    if (serverConfigError) return;
     let active = true;
     const apiBase = getServerUrl();
+    if (!apiBase) return;
     fetch(`${apiBase}/api/health`)
       .then((r) => r.json())
       .then((data: { ok?: boolean; storage?: ServerStorageStatus }) => {
@@ -40,7 +58,7 @@ export function HomePage() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [serverConfigError]);
 
   const cleanJoinCode = normalizeRoomCode(joinCode);
 
@@ -52,6 +70,28 @@ export function HomePage() {
     }
     setJoinError(null);
     navigate(`/r/${cleanJoinCode}`);
+  };
+
+  const handleScanQrCode = async () => {
+    if (!platform.isNative || scanningQr) return;
+    setScanningQr(true);
+    setJoinError(null);
+    try {
+      const scanned = await platform.scanQrCode();
+      if (!scanned) return;
+      const parsed = parseBingoLink(scanned);
+      if (!parsed) {
+        setJoinError('QR code non reconnu : scannez un lien /r/{code} ou un code à 6 caractères.');
+        return;
+      }
+      navigate(parsed.targetPath);
+    } catch (err) {
+      setJoinError(
+        err instanceof Error ? err.message : 'Impossible d’ouvrir le scanner de QR code.'
+      );
+    } finally {
+      setScanningQr(false);
+    }
   };
 
   const handleCreateSubmit = (values: GridEditorSubmitValues) => {
@@ -158,8 +198,10 @@ export function HomePage() {
           </div>
         )}
 
-        {/* Configuration Google Drive propriétaire */}
-        <DriveOwnerSetup storage={storage} onStorageUpdated={setStorage} />
+        {/* Configuration Google Drive propriétaire (web uniquement, jamais dans l'app Android) */}
+        {!platform.isNative && (
+          <DriveOwnerSetup storage={storage} onStorageUpdated={setStorage} />
+        )}
 
         {/* Grille principale responsive : Rejoindre + Éditeur de création */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
@@ -240,6 +282,20 @@ export function HomePage() {
                   <span>Rejoindre la grille</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
+
+                {platform.isNative && (
+                  <button
+                    type="button"
+                    disabled={scanningQr}
+                    onClick={() => {
+                      void handleScanQrCode();
+                    }}
+                    className="w-full min-h-[46px] px-4 rounded-xl border border-slate-300 bg-white text-slate-900 text-sm font-semibold hover:bg-slate-50 transition-colors disabled:opacity-50 inline-flex items-center justify-center gap-2"
+                  >
+                    <QrCode className="w-4 h-4 text-[#1D4ED8] shrink-0" />
+                    <span>{scanningQr ? 'Ouverture du scanner…' : 'Scanner un QR code'}</span>
+                  </button>
+                )}
               </form>
             </section>
           </div>
@@ -313,7 +369,11 @@ export function HomePage() {
               </button>
             </div>
             <div className="p-4 sm:p-5 overflow-y-auto">
-              <DeviceSettingsPanel />
+              <DeviceSettingsPanel
+                onRequestNotificationPermission={() => {
+                  void platform.requestNotificationPermission();
+                }}
+              />
             </div>
           </div>
         </div>

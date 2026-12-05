@@ -23,7 +23,8 @@ function readPackageVersion(): string {
 }
 
 export default defineConfig(() => {
-  const base = normalizeBase(process.env.VITE_BASE_URL);
+  const isAndroidBuild = process.env.VITE_TARGET === 'android';
+  const base = isAndroidBuild ? '/' : normalizeBase(process.env.VITE_BASE_URL);
   const appVersion = readPackageVersion();
 
   return {
@@ -35,6 +36,7 @@ export default defineConfig(() => {
       react(),
       tailwindcss(),
       VitePWA({
+        disable: isAndroidBuild,
         registerType: 'autoUpdate',
         includeAssets: [
           'icon.svg',

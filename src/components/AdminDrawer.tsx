@@ -49,6 +49,7 @@ export type AdminStatusUpdateInput = Omit<AdminUpdateStatusPayload, 'code' | 'ad
 export interface AdminDrawerProps {
   open: boolean;
   room: PublicRoomState;
+  adminKey: string;
   selfPlayerId: string;
   busy: boolean;
   error: string | null;
@@ -78,6 +79,7 @@ const STATUS_OPTIONS: Array<{
 export function AdminDrawer({
   open,
   room,
+  adminKey,
   selfPlayerId,
   busy,
   error,
@@ -847,6 +849,8 @@ export function AdminDrawer({
               initialPool={room.pool}
               claimedCellIndices={claimedIndices}
               currentServerSize={room.size}
+              roomCode={room.code}
+              adminKey={adminKey}
               busy={busy}
               submitLabel="Enregistrer la grille"
               footerHint="Les cases en bleu clair sont déjà cochées : modifier leur texte demandera confirmation."

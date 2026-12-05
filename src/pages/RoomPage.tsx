@@ -108,7 +108,15 @@ export function RoomPage() {
     [location.hash, locationState?.adminKey]
   );
 
-  const { socket, status: socketStatus, connectionError, reconnectCount } = useSocketConnection();
+  const {
+    socket,
+    status: socketStatus,
+    connectionError,
+    resyncRequestId,
+    interactionsBlocked,
+    markResyncComplete,
+    isForegroundOrRecentBackground,
+  } = useSocketConnection();
   const { preferences, resetPreferences } = useDevicePreferences();
 
   const [identity, setIdentity] = useState(() => getOrCreateDeviceIdentity());
@@ -321,37 +329,73 @@ export function RoomPage() {
     };
   }, [roomCode, socket, socketStatus, identity.playerId, identity.playerSecret, adminKey, phase]);
 
-  // 2. Resynchronisation complète automatique après reconnexion
+  // 2. Resynchronisation complète automatique après reconnexion ou reprise (resume Android)
   useEffect(() => {
-    if (reconnectCount === 0 || socketStatus !== 'connected' || phase !== 'playing') return;
+    if (resyncRequestId === 0 || socketStatus !== 'connected') return;
 
-    socket.emit(
-      'room:resync',
-      {
-        code: roomCode,
-        playerId: identity.playerId,
-        playerSecret: identity.playerSecret,
-      },
-      (res) => {
-        if (res.ok) {
-          setRoom(res.room);
-          const updatedSelf = res.room.players.find((p) => p.id === identity.playerId);
-          if (updatedSelf) setSelf(updatedSelf);
-          showToast('Grille resynchronisée');
-        } else if (res.code === 'PLAYER_EXCLUDED') {
-          setPhase('error');
-          setFatalError(res.error);
+    if (phase === 'playing') {
+      let cancelled = false;
+      socket.emit(
+        'room:resync',
+        {
+          code: roomCode,
+          playerId: identity.playerId,
+          playerSecret: identity.playerSecret,
+        },
+        (res) => {
+          if (cancelled) return;
+          markResyncComplete();
+          if (res.ok) {
+            setRoom(res.room);
+            const updatedSelf = res.room.players.find((p) => p.id === identity.playerId);
+            if (updatedSelf) setSelf(updatedSelf);
+            showToast('Grille resynchronisée');
+          } else if (res.code === 'PLAYER_EXCLUDED') {
+            setPhase('error');
+            setFatalError(res.error);
+          }
         }
-      }
-    );
+      );
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    if (phase === 'onboarding') {
+      let cancelled = false;
+      socket.emit(
+        'room:inspect',
+        {
+          code: roomCode,
+          playerId: identity.playerId,
+          playerSecret: identity.playerSecret,
+          adminKey: adminKey ?? undefined,
+        },
+        (inspectRes) => {
+          if (cancelled) return;
+          markResyncComplete();
+          if (inspectRes.ok) {
+            setRoom(inspectRes.room);
+            setIsAdmin(inspectRes.isAdmin);
+          }
+        }
+      );
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    markResyncComplete();
   }, [
-    reconnectCount,
+    resyncRequestId,
     socketStatus,
     phase,
     socket,
     roomCode,
     identity.playerId,
     identity.playerSecret,
+    adminKey,
+    markResyncComplete,
     showToast,
   ]);
 
@@ -399,9 +443,12 @@ export function RoomPage() {
         flashCellHighlight(payload.cellIndex);
         const p = prefsRef.current;
         if (p.notificationsEnabled) {
-          const msg = `${actor?.pseudo ?? 'Un joueur'} a coché « ${cellText} »`;
+          const msg = `${actor?.pseudo ?? 'Un joueur'} a validé « ${cellText} »`;
           showToast(msg);
-          if (typeof document !== 'undefined' && document.hidden) {
+          const shouldSendLocalNotification = platform.isNative
+            ? isForegroundOrRecentBackground()
+            : typeof document !== 'undefined' && document.hidden;
+          if (shouldSendLocalNotification) {
             void platform.notify(snapshot.title, { body: msg });
           }
         }
@@ -507,7 +554,14 @@ export function RoomPage() {
       socket.off('reaction:received', onReaction);
       socket.off('room:kicked', onKicked);
     };
-  }, [socket, roomCode, identity.playerId, flashCellHighlight, showToast]);
+  }, [
+    socket,
+    roomCode,
+    identity.playerId,
+    flashCellHighlight,
+    showToast,
+    isForegroundOrRecentBackground,
+  ]);
 
   // 4. Battement de présence éphémère toutes les 60 s (aucune écriture Drive)
   useEffect(() => {
@@ -996,7 +1050,10 @@ export function RoomPage() {
       if (p.vibrationEnabled) {
         platform.vibrate([40, 60, 40, 60, 120]);
       }
-      if (p.notificationsEnabled && typeof document !== 'undefined' && document.hidden) {
+      const shouldNotifyBingo = platform.isNative
+        ? isForegroundOrRecentBackground()
+        : typeof document !== 'undefined' && document.hidden;
+      if (p.notificationsEnabled && shouldNotifyBingo) {
         void platform.notify(`BINGO ! ${labels.join(' · ')}`, {
           body:
             winnerSet.size > 0
@@ -1035,7 +1092,7 @@ export function RoomPage() {
     }
 
     seenAlmostIdsRef.current = currentAlmostIds;
-  }, [phase, room, currentRound, roundScoring, playersById]);
+  }, [phase, room, currentRound, roundScoring, playersById, isForegroundOrRecentBackground]);
 
   const handleSendReaction = useCallback(
     (emoji: ReactionEmoji) => {
@@ -1167,7 +1224,7 @@ export function RoomPage() {
   );
 
   const handleCellPress = (cellIndex: number) => {
-    if (socketStatus !== 'connected' || !room || !currentRound || !self) return;
+    if (socketStatus !== 'connected' || interactionsBlocked || !room || !currentRound || !self) return;
     const cell = currentRound.cells[cellIndex];
     if (!cell) return;
 
@@ -1420,7 +1477,7 @@ export function RoomPage() {
     return null;
   }
 
-  const isOnline = socketStatus === 'connected';
+  const isOnline = socketStatus === 'connected' && !interactionsBlocked;
   const allEventsNewestFirst = [...room.events].reverse();
   const recentEvents = allEventsNewestFirst.slice(0, 14);
   const textScale = getTextSizeMultiplier(preferences.textSize);
@@ -1602,7 +1659,9 @@ export function RoomPage() {
           >
             {connectionError
               ? connectionError
-              : 'Reconnexion en cours… Les clics sur la grille sont temporairement désactivés.'}
+              : interactionsBlocked && socketStatus === 'connected'
+                ? 'Resynchronisation de la salle en cours… Les clics sur la grille sont temporairement désactivés.'
+                : 'Reconnexion en cours… Les clics sur la grille sont temporairement désactivés.'}
           </div>
         )}
 
@@ -2227,9 +2286,7 @@ export function RoomPage() {
               roomCode={room.code}
               onRequestLeaveAndErase={() => setLeaveAndEraseOpen(true)}
               onRequestNotificationPermission={() => {
-                if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
-                  void Notification.requestPermission();
-                }
+                void platform.requestNotificationPermission();
               }}
             />
           </div>
@@ -2353,6 +2410,7 @@ export function RoomPage() {
         <AdminDrawer
           open={adminOpen}
           room={room}
+          adminKey={adminKey}
           selfPlayerId={self.id}
           busy={adminBusy}
           error={adminError}

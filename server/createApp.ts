@@ -9,6 +9,18 @@ import {
   type ClientToServerEvents,
   type ServerToClientEvents,
 } from '../shared/protocol.ts';
+import {
+  AI_MAX_EXISTING_TEXTS,
+  AI_PROPOSAL_MAX_COUNT,
+  AI_PROPOSAL_MIN_COUNT,
+  AI_THEME_MAX_LENGTH,
+  AI_THEME_MIN_LENGTH,
+  AI_TONE_MAX_LENGTH,
+  AI_TONE_MIN_LENGTH,
+  GeminiServiceError,
+  suggestBingoCellsWithGemini,
+  type SuggestCellsFn,
+} from './gemini.ts';
 import { isOriginAllowed, parseAllowedOrigins } from './originPolicy.ts';
 import { SlidingWindowRateLimiter } from './rateLimiter.ts';
 import { RoomManager } from './roomManager.ts';
@@ -31,6 +43,10 @@ export interface CreateBingoServerOptions {
   connectionRateLimit?: { maxRequests: number; windowMs: number };
   /** Limite de créations de salles par IP/connexion (défaut : 6 / 10 min) */
   roomCreateRateLimit?: { maxRequests: number; windowMs: number };
+  /** Quota d'appels IA par salle (défaut : 5 appels / 60 min) */
+  aiRoomQuota?: { maxRequests: number; windowMs: number };
+  /** Générateur IA injectable (tests automatisés) */
+  suggestCells?: SuggestCellsFn;
   /** Intervalle minimal entre deux nettoyages Drive (défaut : 1 h) */
   cleanupIntervalMs?: number;
   /** Durée d'inactivité avant suppression (défaut : 30 jours) */
@@ -87,6 +103,24 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     maxRequests: options.roomCreateRateLimit?.maxRequests ?? 6,
     windowMs: options.roomCreateRateLimit?.windowMs ?? 10 * 60_000,
   });
+
+  const envAiMaxCalls = Number(process.env.AI_ROOM_MAX_CALLS);
+  const envAiWindowMinutes = Number(process.env.AI_ROOM_WINDOW_MINUTES);
+  const aiRoomMaxRequests =
+    options.aiRoomQuota?.maxRequests ??
+    (Number.isInteger(envAiMaxCalls) && envAiMaxCalls >= 1 && envAiMaxCalls <= 100
+      ? envAiMaxCalls
+      : 5);
+  const aiRoomWindowMs =
+    options.aiRoomQuota?.windowMs ??
+    (Number.isFinite(envAiWindowMinutes) && envAiWindowMinutes >= 1 && envAiWindowMinutes <= 1440
+      ? Math.round(envAiWindowMinutes * 60_000)
+      : 60 * 60_000);
+  const aiRoomLimiter = new SlidingWindowRateLimiter({
+    maxRequests: aiRoomMaxRequests,
+    windowMs: aiRoomWindowMs,
+  });
+  const suggestCellsImpl: SuggestCellsFn = options.suggestCells ?? suggestBingoCellsWithGemini;
 
   // En-têtes de sécurité de base (compatibles iframe preview) + CORS strict
   app.use((req, res, next) => {
@@ -317,6 +351,240 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
       res.json({ ok: true, storage: options.store.getPublicStatus() });
     } catch {
       res.status(401).json({ ok: false, error: 'Jeton Google Drive invalide.' });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // API REST : Propositions de cases IA via Gemini (admin uniquement, quota par salle)
+  // -------------------------------------------------------------------------
+
+  const stripControlChars = (raw: string): string =>
+    raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '');
+
+  const formatWaitDuration = (seconds: number): string => {
+    const safeSec = Math.max(1, Math.ceil(seconds));
+    if (safeSec >= 60) {
+      const mins = Math.ceil(safeSec / 60);
+      return `${mins} min`;
+    }
+    return `${safeSec} s`;
+  };
+
+  app.get('/api/rooms/:code/suggest-cells/quota', async (req: Request, res: Response) => {
+    const ipDecision = restLimiter.consume(`ai-quota:${getClientIp(req)}`);
+    if (!ipDecision.allowed) {
+      res.setHeader('Retry-After', String(Math.ceil(ipDecision.retryAfterMs / 1000)));
+      res.status(429).json({
+        ok: false,
+        code: 'RATE_LIMITED',
+        error: 'Trop de requêtes. Patientez quelques instants.',
+      });
+      return;
+    }
+
+    const adminKey = extractBearerToken(req);
+    if (!adminKey) {
+      res.status(401).json({
+        ok: false,
+        code: 'UNAUTHORIZED_ADMIN',
+        error: 'Authentification administrateur requise.',
+      });
+      return;
+    }
+
+    const rawCode = typeof req.params.code === 'string' ? req.params.code : '';
+    const auth = await roomManager.verifyRoomAdmin(rawCode, adminKey);
+    if (!auth.ok) {
+      const statusCode =
+        auth.code === 'ROOM_NOT_FOUND'
+          ? 404
+          : auth.code === 'UNAUTHORIZED_ADMIN'
+            ? 403
+            : auth.code === 'INVALID_PAYLOAD'
+              ? 400
+              : 503;
+      res.status(statusCode).json(auth);
+      return;
+    }
+
+    const snapshot = aiRoomLimiter.inspect(auth.code);
+    res.json({
+      ok: true,
+      quota: {
+        used: snapshot.used,
+        limit: snapshot.limit,
+        remaining: snapshot.remaining,
+        resetInSeconds: Math.ceil(snapshot.retryAfterMs / 1000),
+      },
+    });
+  });
+
+  app.post('/api/rooms/:code/suggest-cells', async (req: Request, res: Response) => {
+    const ipDecision = restLimiter.consume(`ai-suggest:${getClientIp(req)}`);
+    if (!ipDecision.allowed) {
+      res.setHeader('Retry-After', String(Math.ceil(ipDecision.retryAfterMs / 1000)));
+      res.status(429).json({
+        ok: false,
+        code: 'RATE_LIMITED',
+        error: 'Trop de requêtes. Patientez quelques instants avant de réessayer.',
+      });
+      return;
+    }
+
+    const adminKey = extractBearerToken(req);
+    if (!adminKey) {
+      res.status(401).json({
+        ok: false,
+        code: 'UNAUTHORIZED_ADMIN',
+        error: 'Action réservée à l’administrateur (clé admin manquante).',
+      });
+      return;
+    }
+
+    const rawCode = typeof req.params.code === 'string' ? req.params.code : '';
+    const auth = await roomManager.verifyRoomAdmin(rawCode, adminKey);
+    if (!auth.ok) {
+      const statusCode =
+        auth.code === 'ROOM_NOT_FOUND'
+          ? 404
+          : auth.code === 'UNAUTHORIZED_ADMIN'
+            ? 403
+            : auth.code === 'INVALID_PAYLOAD'
+              ? 400
+              : 503;
+      res.status(statusCode).json(auth);
+      return;
+    }
+
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+      res.status(400).json({ ok: false, code: 'INVALID_PAYLOAD', error: 'Corps de requête invalide.' });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown>;
+    const theme = typeof body.theme === 'string' ? stripControlChars(body.theme).trim() : '';
+    const tone = typeof body.tone === 'string' ? stripControlChars(body.tone).trim() : '';
+    const count = Number(body.count);
+
+    if (theme.length < AI_THEME_MIN_LENGTH || theme.length > AI_THEME_MAX_LENGTH) {
+      res.status(400).json({
+        ok: false,
+        code: 'INVALID_PAYLOAD',
+        error: `Le thème doit contenir entre ${AI_THEME_MIN_LENGTH} et ${AI_THEME_MAX_LENGTH} caractères.`,
+      });
+      return;
+    }
+
+    if (tone.length < AI_TONE_MIN_LENGTH || tone.length > AI_TONE_MAX_LENGTH) {
+      res.status(400).json({
+        ok: false,
+        code: 'INVALID_PAYLOAD',
+        error: `Le ton doit contenir entre ${AI_TONE_MIN_LENGTH} et ${AI_TONE_MAX_LENGTH} caractères.`,
+      });
+      return;
+    }
+
+    if (
+      !Number.isInteger(count) ||
+      count < AI_PROPOSAL_MIN_COUNT ||
+      count > AI_PROPOSAL_MAX_COUNT
+    ) {
+      res.status(400).json({
+        ok: false,
+        code: 'INVALID_PAYLOAD',
+        error: `Le nombre de cases doit être un entier entre ${AI_PROPOSAL_MIN_COUNT} et ${AI_PROPOSAL_MAX_COUNT}.`,
+      });
+      return;
+    }
+
+    let existingTexts: string[] = [];
+    if (body.existingTexts !== undefined) {
+      if (!Array.isArray(body.existingTexts)) {
+        res.status(400).json({
+          ok: false,
+          code: 'INVALID_PAYLOAD',
+          error: 'Le champ existingTexts doit être une liste de textes.',
+        });
+        return;
+      }
+      existingTexts = body.existingTexts
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => stripControlChars(item).trim())
+        .filter((item) => item.length > 0)
+        .slice(0, AI_MAX_EXISTING_TEXTS);
+    }
+
+    // Ne pas consommer le quota salle si la clé Gemini serveur est absente (en mode Gemini par défaut)
+    if (!options.suggestCells && !(process.env.GEMINI_API_KEY?.trim())) {
+      const snapshot = aiRoomLimiter.inspect(auth.code);
+      res.status(503).json({
+        ok: false,
+        code: 'AI_NOT_CONFIGURED',
+        error: 'La génération de propositions IA n’est pas configurée sur le serveur.',
+        quota: {
+          used: snapshot.used,
+          limit: snapshot.limit,
+          remaining: snapshot.remaining,
+          resetInSeconds: Math.ceil(snapshot.retryAfterMs / 1000),
+        },
+      });
+      return;
+    }
+
+    const quotaDecision = aiRoomLimiter.consume(auth.code);
+    if (!quotaDecision.allowed) {
+      const resetInSeconds = Math.max(1, Math.ceil(quotaDecision.retryAfterMs / 1000));
+      res.setHeader('Retry-After', String(resetInSeconds));
+      res.status(429).json({
+        ok: false,
+        code: 'AI_ROOM_QUOTA_EXCEEDED',
+        error: `Quota de propositions IA atteint pour cette salle (${aiRoomMaxRequests}/${aiRoomMaxRequests} appels utilisés). Réessayez dans ${formatWaitDuration(resetInSeconds)}.`,
+        quota: {
+          used: aiRoomMaxRequests,
+          limit: aiRoomMaxRequests,
+          remaining: 0,
+          resetInSeconds,
+        },
+      });
+      return;
+    }
+
+    const afterConsume = aiRoomLimiter.inspect(auth.code);
+    const quotaPayload = {
+      used: afterConsume.used,
+      limit: afterConsume.limit,
+      remaining: afterConsume.remaining,
+      resetInSeconds: Math.ceil(afterConsume.retryAfterMs / 1000),
+    };
+
+    try {
+      const proposals = await suggestCellsImpl({
+        theme,
+        tone,
+        count,
+        existingTexts,
+      });
+      res.json({
+        ok: true,
+        proposals,
+        quota: quotaPayload,
+      });
+    } catch (err) {
+      if (err instanceof GeminiServiceError) {
+        res.status(err.httpStatus).json({
+          ok: false,
+          code: err.code,
+          error: err.message,
+          quota: quotaPayload,
+        });
+        return;
+      }
+      res.status(502).json({
+        ok: false,
+        code: 'AI_UPSTREAM_ERROR',
+        error: 'Impossible de générer les propositions pour le moment. Réessayez.',
+        quota: quotaPayload,
+      });
     }
   });
 

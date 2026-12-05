@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Download, Smartphone, X } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall.ts';
+import { platform } from '../platform/index.ts';
 
 export interface PWAInstallButtonProps {
   compact?: boolean;
@@ -13,6 +14,10 @@ export function PWAInstallButton({
 }: PWAInstallButtonProps) {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showGuide, setShowGuide] = useState(false);
+
+  if (platform.isNative) {
+    return null;
+  }
 
   if (isInstalled) {
     if (!showFallbackHint) return null;

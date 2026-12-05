@@ -64,7 +64,14 @@ export function TvPage() {
   const { code: rawCode } = useParams<{ code: string }>();
   const roomCode = normalizeRoomCode(rawCode ?? '');
 
-  const { socket, status: socketStatus, connectionError, reconnectCount } = useSocketConnection();
+  const {
+    socket,
+    status: socketStatus,
+    connectionError,
+    reconnectCount,
+    resyncRequestId,
+    markResyncComplete,
+  } = useSocketConnection();
   const { preferences, resolvedTheme, updatePreferences } = useDevicePreferences();
 
   const [room, setRoom] = useState<PublicRoomState | null>(null);
@@ -167,6 +174,7 @@ export function TvPage() {
     socket.emit('room:watch', { code: roomCode }, (ack) => {
       if (!active) return;
       setLoading(false);
+      markResyncComplete();
       if (!ack.ok) {
         setErrorMessage(ack.error || 'Impossible de charger la salle.');
         return;
@@ -177,7 +185,7 @@ export function TvPage() {
     return () => {
       active = false;
     };
-  }, [socket, socketStatus, roomCode, reconnectCount]);
+  }, [socket, socketStatus, roomCode, reconnectCount, resyncRequestId, markResyncComplete]);
 
   // Quitte proprement le canal Socket.IO au démontage
   useEffect(() => {
