@@ -1,0 +1,148 @@
+name: Build Android APK
+
+# Wraps the same React client with Capacitor and builds an APK.
+#  - every push / PR / manual run : installable debug APK as a workflow artifact
+#  - keystore secrets present     : also a signed release APK
+#  - tag vX.Y.Z                   : both APKs attached to a GitHub Release
+#
+# Variables: SERVER_URL (required), WEB_DIR (optional), PUBLIC_URL (optional, defaults to the Pages URL)
+# Secrets (optional, for signed release): ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD,
+#                                         ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ vars.WEB_DIR || '.' }}
+    env:
+      VITE_SERVER_URL: ${{ vars.SERVER_URL }}
+      PUBLIC_URL: ${{ vars.PUBLIC_URL || format('https://{0}.github.io/{1}/', github.repository_owner, github.event.repository.name) }}
+      HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require SERVER_URL
+        run: |
+          if [ -z "$VITE_SERVER_URL" ]; then
+            echo "::error::Repository variable SERVER_URL is not set. The app needs the URL of the published AI Studio server."
+            exit 1
+          fi
+
+      - name: Compute version
+        id: version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            name="${GITHUB_REF_NAME#v}"
+          else
+            name="0.0.${GITHUB_RUN_NUMBER}"
+          fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ${{ vars.WEB_DIR || '.' }}/package-lock.json
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build client for Capacitor
+        env:
+          VITE_PUBLIC_URL: ${{ env.PUBLIC_URL }}
+          VITE_TARGET: android
+        run: npm run build:client -- --base=/
+
+      - name: Generate launcher icons (if assets/ exists)
+        run: |
+          if [ -d assets ]; then npx --yes @capacitor/assets generate --android --assetPath assets; fi
+
+      - name: Create and sync Android project
+        run: |
+          if [ ! -d android ]; then npx cap add android; fi
+          npx cap sync android
+
+      - name: Patch manifest and version
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          ANDROID_DIR: android
+        run: python3 "$GITHUB_WORKSPACE/scripts/patch-android.py"
+
+      - name: Build debug APK
+        working-directory: ${{ vars.WEB_DIR || '.' }}/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Build and sign release APK
+        if: env.HAS_KEYSTORE == 'true'
+        working-directory: ${{ vars.WEB_DIR || '.' }}/android
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./gradlew assembleRelease --no-daemon
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/zipalign" -p -f 4 app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:KS_PASS --key-pass env:KEY_PASS \
+            --out "$RUNNER_TEMP/signed.apk" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" verify "$RUNNER_TEMP/signed.apk"
+
+      - name: Collect APKs
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/apk"
+          V="${{ steps.version.outputs.name }}"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/apk/bingo-live-$V-debug.apk"
+          if [ -f "$RUNNER_TEMP/signed.apk" ]; then
+            cp "$RUNNER_TEMP/signed.apk" "$GITHUB_WORKSPACE/apk/bingo-live-$V-release.apk"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bingo-live-apk
+          path: apk/*.apk
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: apk
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: bingo-live-apk
+          path: apk
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: apk/*.apk
+          generate_release_notes: true

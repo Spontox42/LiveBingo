@@ -1,0 +1,86 @@
+name: Deploy web to GitHub Pages
+
+# Builds the React client (the Node/Socket.IO server stays on Google AI Studio / Cloud Run)
+# and publishes it to GitHub Pages.
+#
+# One-time setup (see README.md):
+#   Settings > Pages > Source = "GitHub Actions"
+#   Settings > Secrets and variables > Actions > Variables:
+#     SERVER_URL (required)  e.g. https://bingo-live-xxxx.run.app
+#     WEB_DIR    (optional)  folder holding package.json, default "."
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ vars.WEB_DIR || '.' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require SERVER_URL
+        env:
+          SERVER_URL: ${{ vars.SERVER_URL }}
+        run: |
+          if [ -z "$SERVER_URL" ]; then
+            echo "::error::Repository variable SERVER_URL is not set. GitHub Pages is static, the client needs the URL of the published AI Studio server."
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ${{ vars.WEB_DIR || '.' }}/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck --if-present
+
+      - name: Unit tests
+        run: npm test --if-present
+
+      - name: Configure Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Build client
+        env:
+          VITE_SERVER_URL: ${{ vars.SERVER_URL }}
+          VITE_PUBLIC_URL: ${{ steps.pages.outputs.base_url }}/
+        run: npm run build:client -- --base="${{ steps.pages.outputs.base_path }}/"
+
+      - name: SPA fallback for /r/{code} deep links
+        run: |
+          cp dist/index.html dist/404.html
+          touch dist/.nojekyll
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ vars.WEB_DIR || '.' }}/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
