@@ -77,6 +77,7 @@ import {
   updateSavedPreferences,
 } from '../lib/identity.ts';
 import { getTextSizeMultiplier } from '../lib/preferences.ts';
+import { recordLocalRecentRoom } from '../lib/recentRooms.ts';
 import {
   playBingoFanfare,
   playOneCellLeftSound,
@@ -252,6 +253,18 @@ export function RoomPage() {
       setShareOpen(true);
     }
   }, [roomCode, locationState?.justCreated]);
+
+  // Mémorise la salle dans l'historique local de l'appareil (sans aucune clé admin)
+  useEffect(() => {
+    if (!room) return;
+    recordLocalRecentRoom({
+      code: room.code,
+      title: room.title,
+      size: room.size,
+      status: room.status,
+      hasPassword: room.hasPassword,
+    });
+  }, [room?.code, room?.title, room?.size, room?.status, room?.hasPassword]);
 
   // 1. Inspection initiale de la salle & connexion automatique si appareil connu
   useEffect(() => {

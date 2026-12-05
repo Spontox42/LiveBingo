@@ -81,6 +81,19 @@ export class DriveRateLimitError extends Error {
   }
 }
 
+export interface RoomIndexEntry {
+  code: string;
+  fileId: string;
+  status: RoomData['status'];
+  lastActivityAt: string;
+  title?: string;
+  size?: RoomData['size'];
+  hasPassword?: boolean;
+  playerCount?: number;
+  maxPlayers?: number | null;
+  currentRound?: number;
+}
+
 export interface RoomStore {
   getStatus(): StorageStatus;
   getPublicStatus(): PublicStorageStatus;
@@ -88,6 +101,7 @@ export interface RoomStore {
   getRoom(code: string): Promise<StoredRoom | null>;
   createRoom(room: RoomData): Promise<StoredRoom>;
   updateRoom(code: string, room: RoomData, expectedEtag: string, knownFileId?: string): Promise<StoredRoom>;
+  listRecentRooms(limit: number): Promise<RoomIndexEntry[]>;
   cleanupInactiveRooms(cutoffIso: string, options: CleanupInactiveOptions): Promise<CleanupInactiveResult>;
   testRoundTrip(): Promise<DriveRoundTripResult>;
 }
@@ -99,10 +113,37 @@ export function toPublicStorageStatus(status: StorageStatus): PublicStorageStatu
   };
 }
 
+/**
+ * Google Drive limite chaque entrée `appProperties` (clé + valeur) à 124 octets UTF-8.
+ * On tronque donc proprement le titre en octets UTF-8 (<= 96 octets) pour éviter toute erreur 400 Drive.
+ */
+function truncateUtf8Bytes(raw: string, maxBytes: number): string {
+  const cleaned = raw.replace(/[\u0000-\u001F\u007F]/g, '').trim();
+  if (Buffer.byteLength(cleaned, 'utf8') <= maxBytes) {
+    return cleaned;
+  }
+  let out = '';
+  let bytes = 0;
+  for (const ch of cleaned) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (bytes + chBytes > maxBytes) break;
+    out += ch;
+    bytes += chBytes;
+  }
+  return out.trim();
+}
+
 export function buildAppProperties(room: RoomData): DriveAppProperties {
+  const activePlayerCount = room.players.filter((p) => !p.excluded).length;
   return {
     roomCode: room.code,
     status: room.status,
     lastActivityAt: room.lastActivityAt,
+    title: truncateUtf8Bytes(room.title, 96),
+    size: String(room.size),
+    hasPassword: room.passwordHash ? '1' : '0',
+    playerCount: String(activePlayerCount),
+    maxPlayers: room.settings?.maxPlayers != null ? String(room.settings.maxPlayers) : '',
+    currentRound: String(Math.max(1, room.currentRound || 1)),
   };
 }

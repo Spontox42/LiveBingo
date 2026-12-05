@@ -8,6 +8,7 @@ import {
   type CleanupInactiveResult,
   type DriveRoundTripResult,
   type PublicStorageStatus,
+  type RoomIndexEntry,
   type RoomStore,
   type StorageStatus,
   type StoredRoom,
@@ -169,6 +170,27 @@ export class MemoryRoomStore implements RoomStore {
       fileId: updated.fileId,
       appProperties: buildAppProperties(updated.data),
     };
+  }
+
+  async listRecentRooms(limit: number): Promise<RoomIndexEntry[]> {
+    await delay(this.latencyMs);
+    const safeLimit = Math.max(1, Math.min(30, Math.floor(limit)));
+    return Array.from(this.rooms.values())
+      .filter((entry) => !entry.trashed)
+      .sort((a, b) => Date.parse(b.data.lastActivityAt) - Date.parse(a.data.lastActivityAt))
+      .slice(0, safeLimit)
+      .map((entry) => ({
+        code: entry.data.code,
+        fileId: entry.fileId,
+        status: entry.data.status,
+        lastActivityAt: entry.data.lastActivityAt,
+        title: entry.data.title,
+        size: entry.data.size,
+        hasPassword: Boolean(entry.data.passwordHash),
+        playerCount: entry.data.players.filter((p) => !p.excluded).length,
+        maxPlayers: entry.data.settings?.maxPlayers ?? null,
+        currentRound: entry.data.currentRound,
+      }));
   }
 
   async cleanupInactiveRooms(

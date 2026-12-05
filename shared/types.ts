@@ -187,10 +187,29 @@ export interface PublicRoomState {
   events: RoomEvent[];
 }
 
+export interface PublicRoomSummary {
+  code: string;
+  title: string;
+  size: GridSize;
+  status: RoomStatus;
+  hasPassword: boolean;
+  playerCount: number;
+  maxPlayers: number | null;
+  onlineCount: number;
+  currentRound: number;
+  lastActivityAt: string;
+}
+
 export interface DriveAppProperties {
   roomCode: string;
   status: RoomStatus;
   lastActivityAt: string;
+  title?: string;
+  size?: string;
+  hasPassword?: '0' | '1';
+  playerCount?: string;
+  maxPlayers?: string;
+  currentRound?: string;
 }
 
 export interface ExportedGridJson {

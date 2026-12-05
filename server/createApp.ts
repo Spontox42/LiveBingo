@@ -189,6 +189,57 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     });
   });
 
+  app.get('/api/rooms/recent', async (req: Request, res: Response) => {
+    const origin = req.headers.origin;
+    if (
+      origin &&
+      !isOriginAllowed(req, allowedOrigins, {
+        appUrl,
+        allowMissingOrigin: false,
+      })
+    ) {
+      res.status(403).json({ ok: false, error: 'Origine non autorisée.' });
+      return;
+    }
+
+    const decision = restLimiter.consume(`recent-rooms:${getClientIp(req)}`);
+    if (!decision.allowed) {
+      res.setHeader('Retry-After', String(Math.ceil(decision.retryAfterMs / 1000)));
+      res.status(429).json({
+        ok: false,
+        error: 'Trop de requêtes. Patientez quelques instants avant d’actualiser.',
+      });
+      return;
+    }
+
+    const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 12;
+    const limit =
+      Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(20, Math.floor(rawLimit)) : 12;
+
+    if (!options.store.isConfigured()) {
+      res.json({
+        ok: true,
+        configured: false,
+        rooms: [],
+      });
+      return;
+    }
+
+    try {
+      const rooms = await roomManager.listRecentRooms(limit);
+      res.json({
+        ok: true,
+        configured: true,
+        rooms,
+      });
+    } catch {
+      res.status(502).json({
+        ok: false,
+        error: 'Impossible de charger la liste des parties récentes pour le moment.',
+      });
+    }
+  });
+
   app.get('/api/owner/drive/folders', async (req: Request, res: Response) => {
     const token = extractBearerToken(req);
     if (!token) {

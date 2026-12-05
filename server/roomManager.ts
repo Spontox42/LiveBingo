@@ -78,6 +78,7 @@ import {
   type GridSize,
   type PublicPlayer,
   type PublicRoomState,
+  type PublicRoomSummary,
   type RoomCell,
   type RoomData,
   type RoomEvent,
@@ -100,6 +101,7 @@ import {
   EtagConflictError,
   StorageNotConfiguredError,
   type CleanupInactiveResult,
+  type RoomIndexEntry,
   type RoomStore,
   type StoredRoom,
 } from './storage/types.ts';
@@ -115,6 +117,7 @@ interface CachedRoom {
 const DEFAULT_PRESENCE_FLUSH_INTERVAL_MS = 3 * 60 * 1000; // 3 minutes
 const DEFAULT_CLEANUP_INTERVAL_MS = 60 * 60 * 1000; // 1 heure max entre deux nettoyages
 const DEFAULT_INACTIVE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 jours d'inactivité
+const RECENT_INDEX_CACHE_TTL_MS = 20_000; // 20 s pour limiter les appels Drive files.list
 const MAX_STORED_EVENTS = 1000;
 const MAX_CACHED_ROOMS = 250;
 const MAX_ETAG_RETRIES = 3;
@@ -446,6 +449,8 @@ export class RoomManager {
   private readonly deletePermanently: boolean;
   private lastCleanupAtMs = 0;
   private cleanupInFlight: Promise<CleanupInactiveResult | null> | null = null;
+  private recentIndexCache: { fetchedAtMs: number; entries: RoomIndexEntry[] } | null = null;
+  private recentIndexInFlight: Promise<RoomIndexEntry[]> | null = null;
   private flushTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(store: RoomStore, options?: RoomManagerOptions) {
@@ -479,6 +484,11 @@ export class RoomManager {
 
   clearCache(): void {
     this.cache.clear();
+    this.recentIndexCache = null;
+  }
+
+  private invalidateRecentIndexCache(): void {
+    this.recentIndexCache = null;
   }
 
   /**
@@ -818,6 +828,120 @@ export class RoomManager {
     };
   }
 
+  toPublicRoomSummary(room: RoomData): PublicRoomSummary {
+    const normalized = normalizeRoomData(room);
+    const activePlayers = normalized.players.filter((p) => !p.excluded);
+    const activeIds = new Set(activePlayers.map((p) => p.id));
+    const onlineCount = this.getOnlinePlayerIds(normalized.code).filter((id) =>
+      activeIds.has(id)
+    ).length;
+    return {
+      code: normalized.code,
+      title: normalized.title,
+      size: normalized.size,
+      status: normalized.status,
+      hasPassword: Boolean(normalized.passwordHash),
+      playerCount: activePlayers.length,
+      maxPlayers: normalized.settings.maxPlayers ?? null,
+      onlineCount,
+      currentRound: normalized.currentRound,
+      lastActivityAt: normalized.lastActivityAt,
+    };
+  }
+
+  /**
+   * Retourne les parties en cours et récentes (métadonnées publiques strictes uniquement :
+   * aucun adminKey, aucun passwordHash, aucun identifiant Drive ni liste de joueurs).
+   */
+  async listRecentRooms(limit = 12): Promise<PublicRoomSummary[]> {
+    const safeLimit = Math.max(1, Math.min(20, Math.floor(limit)));
+    if (!this.store.isConfigured()) {
+      return [];
+    }
+
+    const nowMs = Date.now();
+    let indexEntries: RoomIndexEntry[];
+    if (
+      this.recentIndexCache &&
+      nowMs - this.recentIndexCache.fetchedAtMs < RECENT_INDEX_CACHE_TTL_MS
+    ) {
+      indexEntries = this.recentIndexCache.entries;
+    } else if (this.recentIndexInFlight) {
+      indexEntries = await this.recentIndexInFlight;
+    } else {
+      const fetchLimit = Math.max(20, safeLimit);
+      const task = this.store
+        .listRecentRooms(fetchLimit)
+        .then((entries) => {
+          this.recentIndexCache = { fetchedAtMs: Date.now(), entries };
+          return entries;
+        })
+        .finally(() => {
+          this.recentIndexInFlight = null;
+        });
+      this.recentIndexInFlight = task;
+      indexEntries = await task;
+    }
+
+    const summariesByCode = new Map<string, PublicRoomSummary>();
+
+    // 1. Hydrate d'abord avec les entrées en cache mémoire (toujours les plus fraîches + présence live)
+    for (const cached of this.cache.values()) {
+      summariesByCode.set(cached.data.code, this.toPublicRoomSummary(cached.data));
+    }
+
+    // 2. Complète avec l'index Drive/Store (sans télécharger le JSON sauf pour quelques anciens fichiers sans titre)
+    let legacyHydrationsRemaining = 6;
+    for (const entry of indexEntries) {
+      if (summariesByCode.has(entry.code)) continue;
+
+      if (!entry.title && legacyHydrationsRemaining > 0) {
+        legacyHydrationsRemaining -= 1;
+        try {
+          const loaded = await this.ensureLoaded(entry.code);
+          if (loaded) {
+            summariesByCode.set(entry.code, this.toPublicRoomSummary(loaded.data));
+            continue;
+          }
+        } catch {
+          // Repli gracieux sur les métadonnées disponibles sans bloquer la liste
+        }
+      }
+
+      const onlineCount = this.getOnlinePlayerIds(entry.code).length;
+      summariesByCode.set(entry.code, {
+        code: entry.code,
+        title: entry.title || `Salle ${entry.code}`,
+        size: entry.size ?? 5,
+        status: entry.status,
+        hasPassword: Boolean(entry.hasPassword),
+        playerCount: Math.max(entry.playerCount ?? 0, onlineCount),
+        maxPlayers: entry.maxPlayers ?? null,
+        onlineCount,
+        currentRound: entry.currentRound ?? 1,
+        lastActivityAt: entry.lastActivityAt,
+      });
+    }
+
+    const statusWeight = (summary: PublicRoomSummary): number => {
+      if (summary.onlineCount > 0 && summary.status !== 'finished') return 0;
+      if (summary.status === 'active') return 1;
+      if (summary.status === 'waiting') return 2;
+      if (summary.status === 'paused') return 3;
+      return 4;
+    };
+
+    return Array.from(summariesByCode.values())
+      .sort((a, b) => {
+        const wDiff = statusWeight(a) - statusWeight(b);
+        if (wDiff !== 0) return wDiff;
+        const tA = Date.parse(a.lastActivityAt) || 0;
+        const tB = Date.parse(b.lastActivityAt) || 0;
+        return tB - tA;
+      })
+      .slice(0, safeLimit);
+  }
+
   private verifyAdmin(adminKey: string | undefined, room: RoomData): AckError | null {
     if (!adminKey || !verifyToken(adminKey, room.adminKeyHash)) {
       return fail(
@@ -899,6 +1023,7 @@ export class RoomManager {
         cached.fileId = saved.fileId;
         cached.lastPersistedAtMs = Date.now();
         cached.presenceDirty = false;
+        this.invalidateRecentIndexCache();
         return { ok: true, result: outcome.result, room: cached.data };
       } catch (err) {
         if (err instanceof EtagConflictError) {
@@ -1045,6 +1170,7 @@ export class RoomManager {
           presenceDirty: false,
         });
         this.pruneIdleCache();
+        this.invalidateRecentIndexCache();
         return {
           ok: true,
           code,

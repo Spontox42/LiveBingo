@@ -44,6 +44,7 @@ import {
   buildFindRoomByAppPropertiesQuery,
   buildFindRoomByNameQuery,
   buildInactiveRoomsQuery,
+  buildRecentRoomsQuery,
   DriveRoomStore,
   escapeDriveQueryLiteral,
 } from '../server/storage/drive.ts';
@@ -2123,6 +2124,120 @@ describe('Propositions de cases IA (Gemini serveur + quota par salle)', () => {
         expect(content).not.toContain('GEMINI_API_KEY');
       }
     } finally {
+      await server.close();
+    }
+  });
+});
+
+describe('Liste des parties en cours et récentes (GET /api/rooms/recent)', () => {
+  it('construit une requête Drive échappée, trie les salles actives/en ligne en tête et n’expose aucun secret', async () => {
+    // 1. Requête Drive sécurisée contre toute injection
+    expect(() => buildRecentRoomsQuery("folder' or 1=1")).toThrow();
+    const safeQuery = buildRecentRoomsQuery('folder_12345');
+    expect(safeQuery).toContain("'folder_12345' in parents");
+    expect(safeQuery).toContain('trashed = false');
+
+    // 2. Serveur éphémère avec 3 salles : terminée, active sans joueur connecté, active avec joueur connecté + mot de passe
+    const store = new MemoryRoomStore();
+    const server = createBingoServer({
+      store,
+      allowMissingOrigin: true,
+      allowedOrigins: 'https://localhost',
+    });
+
+    await new Promise<void>((resolve) => server.httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.httpServer.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    let liveSocket: TestSocket | null = null;
+    try {
+      const makeTestCells = (prefix: string) =>
+        Array.from({ length: 9 }, (_, i) => ({ text: `${prefix} ${i + 1}`, emoji: '' }));
+
+      const finishedRoom = await server.roomManager.createRoom({
+        title: 'Partie terminée',
+        size: 3,
+        cells: makeTestCells('Fin'),
+      });
+      expect(finishedRoom.ok).toBe(true);
+      if (!finishedRoom.ok) return;
+      await server.roomManager.updateStatus({
+        code: finishedRoom.code,
+        adminKey: finishedRoom.adminKey,
+        status: 'finished',
+      });
+
+      const activeIdleRoom = await server.roomManager.createRoom({
+        title: 'Partie active sans connecté',
+        size: 4,
+        cells: Array.from({ length: 16 }, (_, i) => ({ text: `Idle ${i + 1}`, emoji: '' })),
+      });
+      expect(activeIdleRoom.ok).toBe(true);
+      if (!activeIdleRoom.ok) return;
+
+      const liveRoom = await server.roomManager.createRoom({
+        title: 'Soirée en direct',
+        size: 3,
+        cells: makeTestCells('Live'),
+        password: 'secret-room-password',
+        maxPlayers: 10,
+      });
+      expect(liveRoom.ok).toBe(true);
+      if (!liveRoom.ok) return;
+
+      // Connecte un joueur sur liveRoom pour vérifier onlineCount > 0 et la priorité de tri
+      liveSocket = await connectSocket(baseUrl);
+      const joinAck = await liveSocket.emitWithAck('room:join', {
+        code: liveRoom.code,
+        playerId: 'recent-player-0001',
+        playerSecret: 'recent-player-secret-very-long-0001',
+        pseudo: 'Camille',
+        color: '#2563EB',
+        password: 'secret-room-password',
+      });
+      expect(joinAck.ok).toBe(true);
+
+      // Requête depuis une origine non autorisée -> 403
+      const forbidden = await fetch(`${baseUrl}/api/rooms/recent`, {
+        headers: { Origin: 'https://evil.example' },
+      });
+      expect(forbidden.status).toBe(403);
+
+      // Requête valide -> ordre : liveRoom (en ligne) > activeIdleRoom (active) > finishedRoom (terminée)
+      const res = await fetch(`${baseUrl}/api/rooms/recent?limit=10`);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        ok: boolean;
+        configured: boolean;
+        rooms: Array<Record<string, unknown>>;
+      };
+      expect(body.ok).toBe(true);
+      expect(body.configured).toBe(true);
+      expect(body.rooms.map((r) => r.code)).toEqual([
+        liveRoom.code,
+        activeIdleRoom.code,
+        finishedRoom.code,
+      ]);
+
+      const first = body.rooms[0];
+      expect(first.title).toBe('Soirée en direct');
+      expect(first.size).toBe(3);
+      expect(first.status).toBe('active');
+      expect(first.hasPassword).toBe(true);
+      expect(first.playerCount).toBe(1);
+      expect(first.maxPlayers).toBe(10);
+      expect(first.onlineCount).toBe(1);
+
+      // Aucune donnée sensible exposée dans le résumé public
+      for (const room of body.rooms) {
+        expect(room).not.toHaveProperty('adminKey');
+        expect(room).not.toHaveProperty('adminKeyHash');
+        expect(room).not.toHaveProperty('passwordHash');
+        expect(room).not.toHaveProperty('fileId');
+        expect(room).not.toHaveProperty('players');
+      }
+    } finally {
+      liveSocket?.disconnect();
       await server.close();
     }
   });

@@ -9,6 +9,7 @@ import {
   type GridEditorSubmitValues,
 } from '../components/GridEditorForm.tsx';
 import { PWAInstallButton } from '../components/PWAInstallButton.tsx';
+import { RecentRoomsSection } from '../components/RecentRoomsSection.tsx';
 import { useSocketConnection } from '../hooks/useSocketConnection.ts';
 import { parseBingoLink } from '../lib/deepLinks.ts';
 import { getServerUrl } from '../lib/urls.ts';
@@ -149,6 +150,12 @@ export function HomePage() {
               className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
             >
               Rejoindre
+            </a>
+            <a
+              href="#parties"
+              className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
+            >
+              Parties
             </a>
             <a
               href="#creer"
@@ -298,6 +305,12 @@ export function HomePage() {
                 )}
               </form>
             </section>
+
+            <RecentRoomsSection
+              storageConfigured={storage?.configured}
+              socketStatus={socketStatus}
+              serverConfigError={serverConfigError}
+            />
           </div>
 
           {/* Colonne droite : Éditeur complet de création */}

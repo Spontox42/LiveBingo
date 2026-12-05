@@ -1,6 +1,6 @@
 import { Readable } from 'node:stream';
 import { google, type drive_v3 } from 'googleapis';
-import type { RoomData } from '../../shared/types.ts';
+import type { GridSize, RoomData, RoomStatus } from '../../shared/types.ts';
 import {
   executeWithBackoff,
   getHttpStatus,
@@ -17,6 +17,7 @@ import {
   type CleanupInactiveResult,
   type DriveRoundTripResult,
   type PublicStorageStatus,
+  type RoomIndexEntry,
   type RoomStore,
   type StorageStatus,
   type StoredRoom,
@@ -116,6 +117,14 @@ export function buildInactiveRoomsQuery(folderId: string, cutoffIso: string): st
   const safeFolder = escapeDriveQueryLiteral(assertSafeDriveId(folderId));
   const safeCutoff = escapeDriveQueryLiteral(assertSafeIsoTimestamp(cutoffIso));
   return `'${safeFolder}' in parents and trashed = false and mimeType = 'application/json' and name contains 'room-' and modifiedTime < '${safeCutoff}'`;
+}
+
+/**
+ * Construit la requête de listage des salles récentes dans le dossier Drive configuré.
+ */
+export function buildRecentRoomsQuery(folderId: string): string {
+  const safeFolder = escapeDriveQueryLiteral(assertSafeDriveId(folderId));
+  return `'${safeFolder}' in parents and trashed = false and mimeType = 'application/json' and name contains 'room-'`;
 }
 
 function extractEtag(headers: unknown, fallbackVersion?: string | null): string {
@@ -397,6 +406,14 @@ export class DriveRoomStore implements RoomStore {
             roomCode: appProperties.roomCode,
             status: appProperties.status,
             lastActivityAt: appProperties.lastActivityAt,
+            ...(appProperties.title ? { title: appProperties.title } : {}),
+            ...(appProperties.size ? { size: appProperties.size } : {}),
+            ...(appProperties.hasPassword ? { hasPassword: appProperties.hasPassword } : {}),
+            ...(appProperties.playerCount ? { playerCount: appProperties.playerCount } : {}),
+            ...(appProperties.maxPlayers !== undefined
+              ? { maxPlayers: appProperties.maxPlayers }
+              : {}),
+            ...(appProperties.currentRound ? { currentRound: appProperties.currentRound } : {}),
           },
         },
         media: {
@@ -467,6 +484,14 @@ export class DriveRoomStore implements RoomStore {
                 roomCode: appProperties.roomCode,
                 status: appProperties.status,
                 lastActivityAt: appProperties.lastActivityAt,
+                ...(appProperties.title ? { title: appProperties.title } : {}),
+                ...(appProperties.size ? { size: appProperties.size } : {}),
+                ...(appProperties.hasPassword ? { hasPassword: appProperties.hasPassword } : {}),
+                ...(appProperties.playerCount ? { playerCount: appProperties.playerCount } : {}),
+                ...(appProperties.maxPlayers !== undefined
+                  ? { maxPlayers: appProperties.maxPlayers }
+                  : {}),
+                ...(appProperties.currentRound ? { currentRound: appProperties.currentRound } : {}),
               },
             },
             media: {
@@ -502,6 +527,102 @@ export class DriveRoomStore implements RoomStore {
       }
       throw err;
     }
+  }
+
+  /**
+   * Liste les salles récentes depuis `files.list` (triées par `modifiedTime desc`)
+   * sans télécharger le JSON complet grâce aux métadonnées `appProperties`.
+   */
+  async listRecentRooms(limit: number): Promise<RoomIndexEntry[]> {
+    const safeLimit = Math.max(1, Math.min(30, Math.floor(limit)));
+    const { drive, folderId } = this.getActiveClient();
+    const query = buildRecentRoomsQuery(folderId);
+
+    const listRes = await this.callDrive(() =>
+      drive.files.list({
+        q: query,
+        fields: 'files(id, name, modifiedTime, appProperties)',
+        orderBy: 'modifiedTime desc',
+        pageSize: Math.min(50, safeLimit + 10),
+        spaces: 'drive',
+      })
+    );
+
+    const validStatuses = new Set<RoomStatus>(['waiting', 'active', 'paused', 'finished']);
+    const entries: RoomIndexEntry[] = [];
+    const seen = new Set<string>();
+
+    for (const file of listRes.data.files ?? []) {
+      if (!file.id) continue;
+      const propCode = file.appProperties?.roomCode?.trim().toUpperCase();
+      const nameMatch = file.name ? ROOM_FILENAME_RE.exec(file.name) : null;
+      const code =
+        propCode && VALID_ROOM_CODE_RE.test(propCode)
+          ? propCode
+          : nameMatch?.[1] ?? null;
+
+      if (!code || seen.has(code)) continue;
+      seen.add(code);
+      this.fileIdByCode.set(code, file.id);
+
+      const rawStatus = file.appProperties?.status as RoomStatus | undefined;
+      const status: RoomStatus =
+        rawStatus && validStatuses.has(rawStatus) ? rawStatus : 'active';
+      const lastActivityAt =
+        file.appProperties?.lastActivityAt &&
+        Number.isFinite(Date.parse(file.appProperties.lastActivityAt))
+          ? file.appProperties.lastActivityAt
+          : file.modifiedTime ?? new Date().toISOString();
+
+      const parsedSize = Number(file.appProperties?.size);
+      const size: GridSize | undefined =
+        parsedSize === 3 || parsedSize === 4 || parsedSize === 5 || parsedSize === 6
+          ? parsedSize
+          : undefined;
+
+      const parsedPlayers = Number(file.appProperties?.playerCount);
+      const playerCount =
+        Number.isInteger(parsedPlayers) && parsedPlayers >= 0 ? parsedPlayers : undefined;
+
+      const rawMaxPlayers = file.appProperties?.maxPlayers;
+      const parsedMaxPlayers =
+        rawMaxPlayers && rawMaxPlayers.length > 0 ? Number(rawMaxPlayers) : null;
+      const maxPlayers =
+        rawMaxPlayers === undefined
+          ? undefined
+          : parsedMaxPlayers !== null && Number.isInteger(parsedMaxPlayers) && parsedMaxPlayers >= 2
+            ? parsedMaxPlayers
+            : null;
+
+      const parsedRound = Number(file.appProperties?.currentRound);
+      const currentRound =
+        Number.isInteger(parsedRound) && parsedRound >= 1 ? parsedRound : undefined;
+
+      const title = file.appProperties?.title?.trim() || undefined;
+      const hasPassword =
+        file.appProperties?.hasPassword === '1'
+          ? true
+          : file.appProperties?.hasPassword === '0'
+            ? false
+            : undefined;
+
+      entries.push({
+        code,
+        fileId: file.id,
+        status,
+        lastActivityAt,
+        title,
+        size,
+        hasPassword,
+        playerCount,
+        maxPlayers,
+        currentRound,
+      });
+
+      if (entries.length >= safeLimit) break;
+    }
+
+    return entries;
   }
 
   /**
