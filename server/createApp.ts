@@ -21,6 +21,7 @@ import {
   suggestBingoCellsWithGemini,
   type SuggestCellsFn,
 } from './gemini.ts';
+import { DriveHandoffStore } from './driveHandoff.ts';
 import { isOriginAllowed, parseAllowedOrigins } from './originPolicy.ts';
 import { SlidingWindowRateLimiter } from './rateLimiter.ts';
 import { RoomManager } from './roomManager.ts';
@@ -30,8 +31,18 @@ import {
   getOwnerDriveFolderMetadata,
   listOwnerDriveFolders,
   validateOwnerAccessToken,
+  type DriveFolderItem,
 } from './storage/drive.ts';
 import type { RoomStore } from './storage/types.ts';
+
+export interface OwnerDriveOperations {
+  validateOwnerAccessToken: (
+    accessToken: string
+  ) => Promise<{ email: string | null; displayName: string | null }>;
+  listOwnerDriveFolders: (accessToken: string) => Promise<DriveFolderItem[]>;
+  createOwnerDriveFolder: (accessToken: string, folderName: string) => Promise<DriveFolderItem>;
+  getOwnerDriveFolderMetadata: (accessToken: string, folderId: string) => Promise<DriveFolderItem>;
+}
 
 export interface CreateBingoServerOptions {
   store: RoomStore;
@@ -47,6 +58,8 @@ export interface CreateBingoServerOptions {
   aiRoomQuota?: { maxRequests: number; windowMs: number };
   /** Générateur IA injectable (tests automatisés) */
   suggestCells?: SuggestCellsFn;
+  /** Opérations Drive propriétaire injectables (tests automatisés) */
+  ownerDriveOps?: Partial<OwnerDriveOperations>;
   /** Intervalle minimal entre deux nettoyages Drive (défaut : 1 h) */
   cleanupIntervalMs?: number;
   /** Durée d'inactivité avant suppression (défaut : 30 jours) */
@@ -152,9 +165,42 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     next();
   });
 
+  const handoffClaimLimiter = new SlidingWindowRateLimiter({
+    maxRequests: 45,
+    windowMs: 60_000,
+  });
+  const driveHandoffStore = new DriveHandoffStore();
+  const ownerDriveOps: OwnerDriveOperations = {
+    validateOwnerAccessToken:
+      options.ownerDriveOps?.validateOwnerAccessToken ?? validateOwnerAccessToken,
+    listOwnerDriveFolders:
+      options.ownerDriveOps?.listOwnerDriveFolders ?? listOwnerDriveFolders,
+    createOwnerDriveFolder:
+      options.ownerDriveOps?.createOwnerDriveFolder ?? createOwnerDriveFolder,
+    getOwnerDriveFolderMetadata:
+      options.ownerDriveOps?.getOwnerDriveFolderMetadata ?? getOwnerDriveFolderMetadata,
+  };
+
+  const resolveOwnerBearerToken = (
+    req: Request
+  ): { rawBearer: string; accessToken: string } | { error: string } | null => {
+    const rawBearer = extractBearerToken(req);
+    if (!rawBearer) return null;
+    const resolved = driveHandoffStore.resolveSetupToken(rawBearer);
+    if (resolved.isSetupToken) {
+      if (!resolved.accessToken) {
+        return { error: 'Session Google Drive expirée. Reconnectez-vous avec Google.' };
+      }
+      return { rawBearer, accessToken: resolved.accessToken };
+    }
+    return { rawBearer, accessToken: rawBearer };
+  };
+
   // Limitation de débit sur les endpoints d'administration Drive
   app.use('/api/owner/drive', (req, res, next) => {
-    const decision = restLimiter.consume(getClientIp(req));
+    const limiter = req.path === '/handoff/claim' ? handoffClaimLimiter : restLimiter;
+    const key = req.path === '/handoff/claim' ? `handoff-claim:${getClientIp(req)}` : getClientIp(req);
+    const decision = limiter.consume(key);
     if (!decision.allowed) {
       res.setHeader('Retry-After', String(Math.ceil(decision.retryAfterMs / 1000)));
       res.status(429).json({
@@ -304,16 +350,60 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     }
   });
 
-  app.get('/api/owner/drive/folders', async (req: Request, res: Response) => {
+  // Relais PKCE (S256) pour la connexion Google Drive depuis l'application Android
+  app.post('/api/owner/drive/handoff/start', (req: Request, res: Response) => {
+    const result = driveHandoffStore.start(req.body?.challenge);
+    if (!result.ok) {
+      res.status(result.statusCode).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.post('/api/owner/drive/handoff/complete', async (req: Request, res: Response) => {
     const token = extractBearerToken(req);
     if (!token) {
       res.status(401).json({ ok: false, error: 'Jeton Google Drive manquant.' });
       return;
     }
     try {
+      const owner = await ownerDriveOps.validateOwnerAccessToken(token);
+      const completed = driveHandoffStore.complete(req.body?.handoffId, token, owner.email);
+      if (!completed.ok) {
+        res.status(completed.statusCode).json({ ok: false, error: completed.error });
+        return;
+      }
+      res.json({ ok: true, owner: { email: owner.email } });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Jeton Google Drive invalide ou refusé.';
+      res.status(401).json({ ok: false, error: message });
+    }
+  });
+
+  app.post('/api/owner/drive/handoff/claim', (req: Request, res: Response) => {
+    const result = driveHandoffStore.claim(req.body?.handoffId, req.body?.verifier);
+    if (!result.ok) {
+      res.status(result.statusCode).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json(result);
+  });
+
+  app.get('/api/owner/drive/folders', async (req: Request, res: Response) => {
+    const auth = resolveOwnerBearerToken(req);
+    if (!auth) {
+      res.status(401).json({ ok: false, error: 'Jeton Google Drive manquant.' });
+      return;
+    }
+    if ('error' in auth) {
+      res.status(401).json({ ok: false, error: auth.error });
+      return;
+    }
+    try {
       const [owner, folders] = await Promise.all([
-        validateOwnerAccessToken(token),
-        listOwnerDriveFolders(token),
+        ownerDriveOps.validateOwnerAccessToken(auth.accessToken),
+        ownerDriveOps.listOwnerDriveFolders(auth.accessToken),
       ]);
       res.json({ ok: true, owner, folders });
     } catch (err) {
@@ -323,9 +413,13 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
   });
 
   app.post('/api/owner/drive/folders', async (req: Request, res: Response) => {
-    const token = extractBearerToken(req);
-    if (!token) {
+    const auth = resolveOwnerBearerToken(req);
+    if (!auth) {
       res.status(401).json({ ok: false, error: 'Jeton Google Drive manquant.' });
+      return;
+    }
+    if ('error' in auth) {
+      res.status(401).json({ ok: false, error: auth.error });
       return;
     }
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
@@ -334,8 +428,8 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
       return;
     }
     try {
-      await validateOwnerAccessToken(token);
-      const folder = await createOwnerDriveFolder(token, name);
+      await ownerDriveOps.validateOwnerAccessToken(auth.accessToken);
+      const folder = await ownerDriveOps.createOwnerDriveFolder(auth.accessToken, name);
       res.json({ ok: true, folder });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Impossible de créer le dossier Drive.';
@@ -357,9 +451,13 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
       return;
     }
 
-    const token = extractBearerToken(req);
-    if (!token) {
+    const auth = resolveOwnerBearerToken(req);
+    if (!auth) {
       res.status(401).json({ ok: false, error: 'Jeton Google Drive manquant.' });
+      return;
+    }
+    if ('error' in auth) {
+      res.status(401).json({ ok: false, error: auth.error });
       return;
     }
     const folderId = typeof req.body?.folderId === 'string' ? req.body.folderId.trim() : '';
@@ -370,12 +468,12 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
 
     try {
       const [owner, folder] = await Promise.all([
-        validateOwnerAccessToken(token),
-        getOwnerDriveFolderMetadata(token, folderId),
+        ownerDriveOps.validateOwnerAccessToken(auth.accessToken),
+        ownerDriveOps.getOwnerDriveFolderMetadata(auth.accessToken, folderId),
       ]);
 
       options.store.setOwnerSession({
-        accessToken: token,
+        accessToken: auth.accessToken,
         folderId: folder.id,
         folderName: folder.name,
         ownerEmail: owner.email,
@@ -414,13 +512,17 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
     const status = options.store.getStatus();
     // Empêche tout visiteur non authentifié de déclencher des écritures de diagnostic Drive
     if (status.mode === 'drive-owner-session') {
-      const token = extractBearerToken(req);
-      if (!token) {
+      const auth = resolveOwnerBearerToken(req);
+      if (!auth) {
         res.status(401).json({ ok: false, error: 'Authentification propriétaire requise.' });
         return;
       }
+      if ('error' in auth) {
+        res.status(401).json({ ok: false, error: auth.error });
+        return;
+      }
       try {
-        await validateOwnerAccessToken(token);
+        await ownerDriveOps.validateOwnerAccessToken(auth.accessToken);
       } catch {
         res.status(401).json({ ok: false, error: 'Jeton Google Drive invalide.' });
         return;
@@ -454,13 +556,18 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
       res.status(400).json({ ok: false, error: 'Opération non applicable.' });
       return;
     }
-    const token = extractBearerToken(req);
-    if (!token) {
+    const auth = resolveOwnerBearerToken(req);
+    if (!auth) {
       res.status(401).json({ ok: false, error: 'Authentification requise.' });
       return;
     }
+    if ('error' in auth) {
+      res.status(401).json({ ok: false, error: auth.error });
+      return;
+    }
     try {
-      await validateOwnerAccessToken(token);
+      await ownerDriveOps.validateOwnerAccessToken(auth.accessToken);
+      driveHandoffStore.revokeSetupToken(auth.rawBearer);
       options.store.clearOwnerSession();
       roomManager.clearCache();
       res.json({ ok: true, storage: options.store.getPublicStatus() });
@@ -1181,6 +1288,7 @@ export function createBingoServer(options: CreateBingoServerOptions): BingoServe
   });
 
   const close = async (): Promise<void> => {
+    driveHandoffStore.clear();
     roomManager.dispose();
     await new Promise<void>((resolve) => {
       io.close(() => resolve());

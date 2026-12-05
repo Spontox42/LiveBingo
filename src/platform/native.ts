@@ -280,7 +280,10 @@ export function createNativePlatform(): PlatformAdapter {
         anchor.href = parsed.toString();
         anchor.target = '_blank';
         anchor.rel = 'noopener noreferrer';
+        anchor.style.display = 'none';
+        document.body.appendChild(anchor);
         anchor.click();
+        document.body.removeChild(anchor);
       } catch {
         // ignore invalid URL
       }

@@ -1,6 +1,7 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { NativeAppBridge } from './components/NativeAppBridge.tsx';
 import { PreferencesProvider } from './context/PreferencesContext.tsx';
+import { DriveAuthPage } from './pages/DriveAuthPage.tsx';
 import { HomePage } from './pages/HomePage.tsx';
 import { PrivacyPage } from './pages/PrivacyPage.tsx';
 import { RoomPage } from './pages/RoomPage.tsx';
@@ -13,6 +14,7 @@ export default function App() {
         <NativeAppBridge />
         <Routes>
           <Route path="/" element={<HomePage />} />
+          <Route path="/drive-auth" element={<DriveAuthPage />} />
           <Route path="/confidentialite" element={<PrivacyPage />} />
           <Route path="/r/:code/tv" element={<TvPage />} />
           <Route path="/r/:code" element={<RoomPage />} />

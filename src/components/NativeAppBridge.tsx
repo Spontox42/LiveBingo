@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
+import { notifyDriveAuthHandoffReturn } from '../auth/googleDriveAuth.ts';
 import { useDevicePreferences } from '../context/PreferencesContext.tsx';
 import { useSocketConnection } from '../hooks/useSocketConnection.ts';
-import { parseBingoLink } from '../lib/deepLinks.ts';
+import { parseBingoLink, parseDriveAuthDeepLink } from '../lib/deepLinks.ts';
 import { platform } from '../platform/index.ts';
 import { ServerConfigErrorScreen, UpdateRequiredScreen } from './UpdateRequiredScreen.tsx';
 
@@ -44,6 +45,15 @@ export function NativeAppBridge() {
     if (!platform.isNative) return;
 
     const handleDeepLink = (rawUrl: string) => {
+      const driveAuth = parseDriveAuthDeepLink(rawUrl);
+      if (driveAuth) {
+        notifyDriveAuthHandoffReturn(driveAuth.handoffId);
+        if (locationPathRef.current !== '/') {
+          navigate('/', { replace: true });
+        }
+        return;
+      }
+
       const parsed = parseBingoLink(rawUrl);
       if (!parsed) return;
       navigate(parsed.targetPath);

@@ -185,7 +185,7 @@ export function AdminRoomsSection({
           ))}
         </div>
       ) : rooms.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 py-4 text-center space-y-1">
+        <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-4 py-4 text-center space-y-2">
           <p className="text-sm font-semibold text-slate-800">
             {storageConfigured === false
               ? 'Connectez Google Drive pour retrouver vos salles'
@@ -194,6 +194,16 @@ export function AdminRoomsSection({
           <p className="text-xs text-slate-500">
             Les grilles que vous créez s’affichent ici automatiquement pour les rouvrir en tant qu’admin.
           </p>
+          {storageConfigured === false && (
+            <div className="pt-1">
+              <a
+                href="#drive-setup"
+                className="inline-flex items-center justify-center min-h-[40px] px-4 rounded-xl bg-[#1D4ED8] text-white text-xs font-semibold hover:bg-[#1E40AF] transition-colors"
+              >
+                Connecter Google Drive et choisir un dossier
+              </a>
+            </div>
+          )}
         </div>
       ) : (
         <ul className="space-y-2.5" aria-label="Liste de mes salles administrateur">

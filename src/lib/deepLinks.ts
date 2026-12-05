@@ -124,6 +124,57 @@ function decodeSafe(segment: string): string {
   }
 }
 
+const VALID_DRIVE_HANDOFF_ID_RE = /^[A-Za-z0-9_-]{24,64}$/;
+
+/**
+ * Analyse un lien profond de retour après connexion Google Drive dans le navigateur système :
+ * - bingolive://drive-auth?handoff=<id>
+ * - bingolive://drive-auth#handoff=<id>
+ * - https://.../drive-auth#handoff=<id>
+ * Ne transporte JAMAIS de jeton OAuth2 : uniquement l'identifiant de relais PKCE.
+ */
+export function parseDriveAuthDeepLink(
+  rawInput: string | null | undefined
+): { handoffId: string } | null {
+  if (typeof rawInput !== 'string') return null;
+  const trimmed = rawInput.trim();
+  if (!trimmed || trimmed.length > 1024) return null;
+
+  let parsed: URL;
+  try {
+    if (trimmed.startsWith('/')) {
+      parsed = new URL(trimmed, 'https://bingolive.invalid');
+    } else {
+      parsed = new URL(trimmed);
+    }
+  } catch {
+    return null;
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== 'bingolive:' && protocol !== 'https:' && protocol !== 'http:') {
+    return null;
+  }
+
+  const rawSegments =
+    protocol === 'bingolive:' && parsed.hostname
+      ? [parsed.hostname, ...parsed.pathname.split('/')]
+      : parsed.pathname.split('/');
+  const segments = rawSegments.map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (!segments.includes('drive-auth')) {
+    return null;
+  }
+
+  const fromQuery = parsed.searchParams.get('handoff')?.trim() ?? '';
+  const fromHash = new URLSearchParams(parsed.hash.replace(/^#/, '')).get('handoff')?.trim() ?? '';
+  const candidate = fromQuery || fromHash;
+  if (!candidate || !VALID_DRIVE_HANDOFF_ID_RE.test(candidate)) {
+    return null;
+  }
+
+  return { handoffId: candidate };
+}
+
 /**
  * Garantit qu'un lien partagé aux joueurs est toujours un lien web (http/https),
  * jamais un schéma bingolive:// seul, et ne contient jamais la clé admin.
@@ -136,3 +187,4 @@ export function sanitizePublicShareUrl(rawUrl: string): string {
   parsed.hash = '';
   return parsed.toString();
 }
+

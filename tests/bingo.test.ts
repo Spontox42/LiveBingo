@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
@@ -26,7 +27,11 @@ import {
   type RoomRound,
   type RoomSettings,
 } from '../shared/types.ts';
-import { parseBingoLink, sanitizePublicShareUrl } from '../src/lib/deepLinks.ts';
+import {
+  parseBingoLink,
+  parseDriveAuthDeepLink,
+  sanitizePublicShareUrl,
+} from '../src/lib/deepLinks.ts';
 import { buildHistoryCsv } from '../src/lib/exportUtils.ts';
 import {
   ConnectionLifecycleMachine,
@@ -2401,6 +2406,215 @@ describe('Reconnexion automatique admin créateur & liste Mes salles (POST /api/
     } finally {
       creatorSocket?.disconnect();
       otherSocket?.disconnect();
+      await server.close();
+    }
+  });
+});
+
+describe('Connexion Google Drive & choix de dossier sur Android (relais PKCE S256)', () => {
+  it('analyse les liens profonds bingolive://drive-auth sans accepter d’identifiants ou schémas invalides', () => {
+    const validId = 'AbCdEfGhIjKlMnOpQrStUvWxYz012345';
+    expect(parseDriveAuthDeepLink(`bingolive://drive-auth?handoff=${validId}`)).toEqual({
+      handoffId: validId,
+    });
+    expect(parseDriveAuthDeepLink(`bingolive://drive-auth#handoff=${validId}`)).toEqual({
+      handoffId: validId,
+    });
+    expect(
+      parseDriveAuthDeepLink(`https://serveur.example.com/drive-auth#handoff=${validId}`)
+    ).toEqual({
+      handoffId: validId,
+    });
+    expect(parseDriveAuthDeepLink('bingolive://drive-auth?handoff=tropcourt')).toBeNull();
+    expect(parseDriveAuthDeepLink('javascript:alert(1)')).toBeNull();
+    expect(parseDriveAuthDeepLink('bingolive://r/A7K9P2')).toBeNull();
+  });
+
+  it('effectue le relais PKCE complet depuis https://localhost, garde le jeton OAuth côté serveur et permet de lister/créer un dossier Drive', async () => {
+    const store = new MemoryRoomStore();
+    const fakeGoogleAccessToken = 'ya29.fake-google-drive-access-token-secret-12345';
+    const folders: Array<{ id: string; name: string; modifiedTime: string | null }> = [
+      { id: 'folder_bingo_01', name: 'Bingo Live', modifiedTime: '2026-12-05T10:00:00.000Z' },
+    ];
+
+    const server = createBingoServer({
+      store,
+      allowMissingOrigin: false,
+      ownerDriveOps: {
+        validateOwnerAccessToken: async (token) => {
+          if (token !== fakeGoogleAccessToken) {
+            throw new Error('Jeton Google refusé');
+          }
+          return { email: 'orga@example.com', displayName: 'Organisateur' };
+        },
+        listOwnerDriveFolders: async (token) => {
+          if (token !== fakeGoogleAccessToken) throw new Error('Unauthorized');
+          return [...folders];
+        },
+        createOwnerDriveFolder: async (token, name) => {
+          if (token !== fakeGoogleAccessToken) throw new Error('Unauthorized');
+          const created = {
+            id: `folder_created_${folders.length + 1}`,
+            name,
+            modifiedTime: new Date().toISOString(),
+          };
+          folders.unshift(created);
+          return created;
+        },
+      },
+    });
+
+    await new Promise<void>((resolve) => server.httpServer.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.httpServer.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    try {
+      const verifier = crypto.randomBytes(32).toString('base64url');
+      const challenge = crypto.createHash('sha256').update(verifier, 'utf8').digest('base64url');
+
+      // 1. Origine inconnue refusée sur /handoff/start
+      const forbiddenStart = await fetch(`${baseUrl}/api/owner/drive/handoff/start`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://evil.example',
+        },
+        body: JSON.stringify({ challenge }),
+      });
+      expect(forbiddenStart.status).toBe(403);
+
+      // 2. Android (Origin: https://localhost) démarre un relais PKCE
+      const startRes = await fetch(`${baseUrl}/api/owner/drive/handoff/start`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://localhost',
+        },
+        body: JSON.stringify({ challenge }),
+      });
+      expect(startRes.status).toBe(200);
+      const startBody = (await startRes.json()) as { ok: boolean; handoffId: string };
+      expect(startBody.ok).toBe(true);
+      expect(startBody.handoffId.length).toBeGreaterThanOrEqual(24);
+
+      // 3. Avant la connexion dans Chrome, claim renvoie status = pending ; mauvais verifier -> 403
+      const pendingRes = await fetch(`${baseUrl}/api/owner/drive/handoff/claim`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://localhost',
+        },
+        body: JSON.stringify({ handoffId: startBody.handoffId, verifier }),
+      });
+      expect(pendingRes.status).toBe(200);
+      expect(await pendingRes.json()).toEqual({ ok: true, status: 'pending' });
+
+      const badVerifierRes = await fetch(`${baseUrl}/api/owner/drive/handoff/claim`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://localhost',
+        },
+        body: JSON.stringify({
+          handoffId: startBody.handoffId,
+          verifier: crypto.randomBytes(32).toString('base64url'),
+        }),
+      });
+      expect(badVerifierRes.status).toBe(403);
+
+      // 4. Chrome sur la page /drive-auth (même origine serveur) valide le jeton Google
+      const badTokenComplete = await fetch(`${baseUrl}/api/owner/drive/handoff/complete`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: baseUrl,
+          Authorization: 'Bearer invalid-google-token-value',
+        },
+        body: JSON.stringify({ handoffId: startBody.handoffId }),
+      });
+      expect(badTokenComplete.status).toBe(401);
+
+      const completeRes = await fetch(`${baseUrl}/api/owner/drive/handoff/complete`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: baseUrl,
+          Authorization: `Bearer ${fakeGoogleAccessToken}`,
+        },
+        body: JSON.stringify({ handoffId: startBody.handoffId }),
+      });
+      expect(completeRes.status).toBe(200);
+      expect(await completeRes.json()).toEqual({
+        ok: true,
+        owner: { email: 'orga@example.com' },
+      });
+
+      // 5. Android récupère la session : reçoit un setupToken opaque (jamais le jeton Google brut)
+      const claimRes = await fetch(`${baseUrl}/api/owner/drive/handoff/claim`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://localhost',
+        },
+        body: JSON.stringify({ handoffId: startBody.handoffId, verifier }),
+      });
+      expect(claimRes.status).toBe(200);
+      const claimText = await claimRes.text();
+      expect(claimText).not.toContain(fakeGoogleAccessToken);
+      const claimBody = JSON.parse(claimText) as {
+        ok: boolean;
+        status: string;
+        setupToken: string;
+        owner: { email: string };
+      };
+      expect(claimBody.ok).toBe(true);
+      expect(claimBody.status).toBe('ready');
+      expect(claimBody.setupToken.startsWith('setup_')).toBe(true);
+      expect(claimBody.owner.email).toBe('orga@example.com');
+
+      // 6. Usage unique : une seconde tentative de claim échoue en 404
+      const replayRes = await fetch(`${baseUrl}/api/owner/drive/handoff/claim`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://localhost',
+        },
+        body: JSON.stringify({ handoffId: startBody.handoffId, verifier }),
+      });
+      expect(replayRes.status).toBe(404);
+
+      // 7. Android liste et crée des dossiers Drive avec Authorization: Bearer setup_...
+      const listRes = await fetch(`${baseUrl}/api/owner/drive/folders`, {
+        headers: {
+          Origin: 'https://localhost',
+          Authorization: `Bearer ${claimBody.setupToken}`,
+        },
+      });
+      expect(listRes.status).toBe(200);
+      const listBody = (await listRes.json()) as {
+        ok: boolean;
+        folders: Array<{ id: string; name: string }>;
+      };
+      expect(listBody.ok).toBe(true);
+      expect(listBody.folders[0]?.name).toBe('Bingo Live');
+
+      const createFolderRes = await fetch(`${baseUrl}/api/owner/drive/folders`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://localhost',
+          Authorization: `Bearer ${claimBody.setupToken}`,
+        },
+        body: JSON.stringify({ name: 'Soirées Android' }),
+      });
+      expect(createFolderRes.status).toBe(200);
+      const createdBody = (await createFolderRes.json()) as {
+        ok: boolean;
+        folder: { id: string; name: string };
+      };
+      expect(createdBody.ok).toBe(true);
+      expect(createdBody.folder.name).toBe('Soirées Android');
+    } finally {
       await server.close();
     }
   });

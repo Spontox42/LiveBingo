@@ -211,8 +211,8 @@ export function HomePage() {
           </div>
         )}
 
-        {/* Configuration Google Drive propriétaire (web uniquement, jamais dans l'app Android) */}
-        {!platform.isNative && (
+        {/* Configuration Google Drive propriétaire (Web et application Android) */}
+        {!serverConfigError && (
           <DriveOwnerSetup storage={storage} onStorageUpdated={setStorage} />
         )}
 
